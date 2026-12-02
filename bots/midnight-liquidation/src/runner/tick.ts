@@ -589,6 +589,8 @@ const prepareRoutes = async (deps: {
   gates: DepthGates
   /** One liquidation's gas, in units of the given loan token, at this tick's gas price. */
   gasFor: (loanToken: Address) => bigint
+  /** Whether the budget deferred this position last tick: its reads go first. */
+  carried: (label: string) => boolean
   logger: Logger
 }): Promise<Map<SizedCandidate, RouteState>> => {
   const { sized, routing, suppressed, logger } = deps
@@ -651,7 +653,11 @@ const prepareRoutes = async (deps: {
   // path exactly as before, and so does one the tick's read budget no longer covers (`undefined`).
   const read = deps.exact?.read
   if (read) {
-    const withRoute = resolvable.filter(candidate => states.get(candidate)?.kind === 'route')
+    // Positions the budget deferred last tick read first, so a budget smaller than the backlog moves
+    // through it instead of re-reading the same leaders every tick (their readings may have expired).
+    const withRoute = resolvable
+      .filter(candidate => states.get(candidate)?.kind === 'route')
+      .toSorted((a, b) => Number(deps.carried(b.label)) - Number(deps.carried(a.label)))
     const reads = await Promise.all(
       withRoute.map(candidate => {
         const state = states.get(candidate) as Extract<RouteState, { kind: 'route' }>
@@ -1011,6 +1017,11 @@ export async function runTick(deps: {
    * is a net after it; absent, gas is priced at zero (tests, chains without an on-chain price).
    */
   gasCost?: (loanToken: Address) => Promise<bigint>
+  /**
+   * Positions the read budget deferred, carried from one tick to the next (owned by the caller): their
+   * readings are taken first next tick, and the set is replaced with this tick's deferrals.
+   */
+  deferredCarry?: Set<string>
   logger: Logger
 }): Promise<TickCounters> {
   const planCap = deps.planCap ?? planCandidateCap
@@ -1164,8 +1175,15 @@ export async function runTick(deps: {
     exact,
     gates: { impactBps: routing.maxRouteImpactBps, minSurplusBps, minSurplusUnits },
     gasFor,
+    carried: label => deps.deferredCarry?.has(label) ?? false,
     logger
   })
+  if (deps.deferredCarry) {
+    deps.deferredCarry.clear()
+    for (const [candidate, state] of states) {
+      if (state.kind === 'route' && state.deferred) deps.deferredCarry.add(candidate.label)
+    }
+  }
 
   // 6. Rank net of route cost, THEN truncate. Both halves matter: charging the route makes a swap-free
   // slot beat a nominally larger swap slot the incentive cannot fund, and capping afterwards means the

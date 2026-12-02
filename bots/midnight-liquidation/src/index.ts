@@ -224,6 +224,8 @@ async function main() {
       })
     : null
   const rcfStrikes = createRcfStrikes()
+  // Positions the read budget deferred, read first on the next tick (see TickDeps.deferredCarry).
+  const deferredCarry = new Set<string>()
   // One liquidation's gas in loan-token units: the estimate at this block's fee, priced through the
   // same pools (0.01 WETH -> loan token, re-read once a minute). With no on-chain venue or no WETH
   // route it prices at zero, and the gates fall back to the surplus floors alone.
@@ -550,6 +552,7 @@ async function main() {
       },
       rcfStrikes,
       gasCost,
+      deferredCarry,
       rampBackoffMaxBlocks: config.quoting.backoffBaseBlocks,
       backoff,
       cooldown,

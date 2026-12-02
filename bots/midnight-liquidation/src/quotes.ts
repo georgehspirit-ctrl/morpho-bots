@@ -160,11 +160,15 @@ export function composeQuoting(deps: {
         // A close-out is sent repay-exact, so the chain derives the seize and the swap must sell what
         // was actually seized, not the planned amount.
         sellBalance: plan.closeOut === true,
-        // Chain time from the lens: the fork warps it far past the host clock.
-        nowSeconds: out.blockTimestamp,
+        // The later of chain and wall time: the router checks its deadline against the block the tx
+        // lands in. Chain time alone failed on the fork (TransactionDeadlinePassed in simulation, run
+        // 14); wall time alone fails where the fork warps the chain far past the host clock.
+        nowSeconds: maxBig(out.blockTimestamp, BigInt(Math.floor(Date.now() / 1000))),
         id: label,
         candidate: candidateOf(plan)
       })
     }
   }
 }
+
+const maxBig = (a: bigint, b: bigint): bigint => (a > b ? a : b)
