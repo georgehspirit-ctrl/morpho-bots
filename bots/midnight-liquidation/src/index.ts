@@ -216,7 +216,13 @@ async function main() {
     getDecimals: token =>
       readContract(client, { address: token, abi: erc20Abi, functionName: 'decimals' }),
     usdPriceOf: async token => tokenPrices.usdPriceOf(token),
-    indicativeQuote: (venue, params) => priceByVenue(probeClient, { venue, baseUrls, params }),
+    // The Executor rides along for Rialto, which prices per taker; the aggregators ignore it.
+    indicativeQuote: (venue, params) =>
+      priceByVenue(probeClient, {
+        venue,
+        baseUrls,
+        params: { ...params, executor: config.executooorAddress }
+      }),
     staleMs: config.probe.staleMs,
     logger
   })

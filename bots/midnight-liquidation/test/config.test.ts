@@ -47,6 +47,8 @@ const CHAIN_MAP: Record<number, ChainConfig> = {
       priorityFeeGwei: '0.1',
       maxGasLimit: 15_000_000n,
       seizeCapMarginBps: 30,
+      minSurplusUnits: 0n,
+      onchainFromBlock: null,
       backoffBaseBlocks: 2n,
       backoffMaxBlocks: 64n
     }
@@ -104,6 +106,24 @@ const SHIPPED_ROWS: Record<
     seizeCapMarginBps: 60,
     backoffBaseBlocks: 1n,
     backoffMaxBlocks: 11n
+  },
+  // Robinhood Chain: the same wall-clock intents at a 0.101 s block. Missing since the chain was added,
+  // which is what the supported-set test below exists to catch.
+  4663: {
+    midnight: getAddress('0x6120765Ba5336150BbdDdD0Cd9108B5bFD369632'),
+    tuning: {
+      settledCooldownBlocks: 396n,
+      stuckBlocks: 79n,
+      reconcileEveryBlocks: 59,
+      balanceEveryBlocks: 594n,
+      maxBumpAttempts: 3
+    },
+    maxGasLimit: 15_000_000n,
+    maxFeeWei: parseGwei('300'),
+    priorityFeeWei: parseGwei('0.01'),
+    seizeCapMarginBps: 30,
+    backoffBaseBlocks: 40n,
+    backoffMaxBlocks: 1267n
   }
 }
 

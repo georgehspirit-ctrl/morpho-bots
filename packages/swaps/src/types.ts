@@ -105,6 +105,11 @@ export type PriceParameters = TokenInDecimals & {
   tokenIn: Address // sell token (collateral)
   tokenOut: Address // buy token (loan)
   amountIn: bigint // the sell size to price
+  /**
+   * The would-be taker, for an RFQ venue that prices per taker (Rialto). The probe sells nothing, so
+   * nothing else reads it; a caller that knows its Executor passes it.
+   */
+  executor?: Address
 }
 
 /** A venue's indicative output for a {@link PriceParameters} probe — raw integer `tokenOut` units. */

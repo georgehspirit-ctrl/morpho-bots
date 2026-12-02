@@ -775,6 +775,7 @@ describe('runTick', () => {
           chainHead: 100n,
           caller: CALLER,
           seizeCapMarginBps: 0,
+          minSurplusUnits: 0n,
           headroomFloorBps: 0,
           minSurplusBps: 0,
           readLens: stubReadLens(lensOut()),

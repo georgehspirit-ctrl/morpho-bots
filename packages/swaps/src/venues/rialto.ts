@@ -149,6 +149,9 @@ export async function priceRialto(
   entry: RialtoEntry,
   params: PriceParameters
 ): Promise<PriceQuote> {
+  if (!params.executor) {
+    throw new QuoteError('api_error', 'rialto: the indicative quote needs the taker (executor)')
+  }
   const json = await client.getJson<RialtoQuote>({
     venue: 'rialto',
     url: quoteUrl(entry, params, params.executor)
@@ -156,5 +159,7 @@ export async function priceRialto(
 
   const out = BigInt(json.buy_amount ?? '0')
   if (out === 0n) throw new QuoteError('no_route', 'rialto: no indicative price for this pair/size')
-  return { amountOut: out }
+  // `expectedAmountOut`, the field the venue selector reads. This returned `amountOut`, so every Rialto
+  // rung cached `undefined` and the venue could never be ranked.
+  return { expectedAmountOut: out }
 }
