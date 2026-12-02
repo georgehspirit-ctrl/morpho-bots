@@ -294,8 +294,9 @@ async function main() {
       midnight: config.midnight,
       market,
       collateralIndex: plan.collateralIndex,
-      seizedAssets: plan.seizedAssets,
-      repaidUnits: plan.repaidUnits,
+      // A close-out goes repay-exact (see LiquidationPlan.closeOut); everything else seize-exact.
+      seizedAssets: plan.closeOut ? 0n : plan.seizedAssets,
+      repaidUnits: plan.closeOut ? plan.repaidUnits : 0n,
       borrower,
       postMaturityMode: plan.postMaturityMode,
       plan: swapPlan,

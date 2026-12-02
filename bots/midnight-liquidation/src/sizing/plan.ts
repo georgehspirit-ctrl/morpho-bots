@@ -127,6 +127,12 @@ export type LiquidationPlan = {
   oraclePrice: bigint
   /** {@link CollateralSlot.swapFree} for the seized slot. */
   swapFree: boolean
+  /**
+   * A post-maturity pass that clears the whole debt: sent REPAY-exact (`repaidUnits` = the debt,
+   * `seizedAssets` 0 on-chain) so a rising LIF cannot leave dust. `seizedAssets` stays the seize the
+   * swap sells. Absent on every other plan, which is sent seize-exact.
+   */
+  closeOut?: boolean
 }
 
 /**
@@ -408,7 +414,15 @@ const postMaturityPlan = (input: PlanInput, slot: CollateralSlot): PlanOutcome =
   const effectiveDebt = input.debt - input.badDebt
   const wholeSlotRepaid = impliedRepaidUnits(slot.amt, slot.price, lif)
   if (wholeSlotRepaid <= effectiveDebt) return sized(wholeSlotPlan(slot, lif, true))
-  return capBoundPlan({ slot, cap: effectiveDebt, lif, marginBps: 0, postMaturityMode: true })
+  const bound = capBoundPlan({ slot, cap: effectiveDebt, lif, marginBps: 0, postMaturityMode: true })
+  // Close-out: sent repay-exact for the whole debt. Seize-exact would still leave dust, because the
+  // LIF rises between sizing and inclusion and a fixed seize then derives a smaller repay (0.01 USDG
+  // of 382 on the fork at maturity+60 s). Repay-exact clears the debt to the unit; the chain derives a
+  // seize at least this plan's (the same floors, at an LIF no lower), the swap sells this plan's seize,
+  // and the exec's trailing sweep hands any extra collateral to the liquidator.
+  return bound.plan
+    ? sized({ ...bound.plan, repaidUnits: effectiveDebt, closeOut: true })
+    : bound
 }
 
 /**
@@ -421,6 +435,8 @@ const postMaturityPlan = (input: PlanInput, slot: CollateralSlot): PlanOutcome =
 export const resizePlan = (chosen: LiquidationPlan, seizedAssets: bigint): LiquidationPlan => ({
   ...chosen,
   seizedAssets,
+  repaidUnits: 0n,
+  closeOut: false,
   impliedRepaidUnits: impliedRepaidUnits(seizedAssets, chosen.oraclePrice, chosen.lif)
 })
 

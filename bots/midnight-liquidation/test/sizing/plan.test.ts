@@ -133,7 +133,7 @@ describe('plan', () => {
     ).toMatchObject({
       collateralIndex: 3,
       seizedAssets: maxSeizeForCap(1000n * WAD, ORACLE_PRICE_SCALE, MAX_LIF), // cap = debt - badDebt
-      repaidUnits: 0n,
+      repaidUnits: 1000n * WAD, // close-out: repay-exact for the whole debt
       postMaturityMode: true
     })
   })
@@ -152,6 +152,8 @@ describe('plan', () => {
       postMaturityMode: true
     })
     expect(sized?.impliedRepaidUnits).toBe(1000n * WAD)
+    // Sent repay-exact: a rising LIF between sizing and inclusion cannot leave a remainder.
+    expect(sized).toMatchObject({ closeOut: true, repaidUnits: 1000n * WAD })
   })
 
   it('resizes a plan to a smaller seize with its repay re-derived', () => {
@@ -269,7 +271,7 @@ describe('plan', () => {
     ).toMatchObject({
       collateralIndex: 3,
       seizedAssets: maxSeizeForCap(1000n * WAD, ORACLE_PRICE_SCALE, MAX_LIF),
-      repaidUnits: 0n,
+      repaidUnits: 1000n * WAD,
       postMaturityMode: true
     })
   })
@@ -287,7 +289,7 @@ describe('plan', () => {
     ).toMatchObject({
       collateralIndex: 3,
       seizedAssets: maxSeizeForCap(1000n * WAD, ORACLE_PRICE_SCALE, MAX_LIF),
-      repaidUnits: 0n,
+      repaidUnits: 1000n * WAD,
       postMaturityMode: true
     })
   })
