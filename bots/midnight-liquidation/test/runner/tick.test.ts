@@ -1976,6 +1976,20 @@ describe('runTick — depth, RCF and ramp', () => {
     expectCounterIdentities(counters)
   })
 
+  it('does not probe for a partial when price, not depth, fails the whole seize', async () => {
+    // 0.5% under the oracle at every size: a 20% surplus bar fails the whole seize and would fail any
+    // part of it the same way, so the leg costs one reading, not a search.
+    const sizes: bigint[] = []
+    const exactOut = async (_pair: VenuePair, amountIn: bigint) => {
+      sizes.push(amountIn)
+      return amountIn - amountIn / 200n
+    }
+    const { events } = await runWith({ exactOut, maxRouteImpactBps: 500, minSurplusBps: 2000 })
+    expect(sizes).toHaveLength(1)
+    expect(events.some(e => e.event === 'plan.resized')).toBe(false)
+    expect(events.find(e => e.event === 'quote.skipped_on_depth')).toBeDefined()
+  })
+
   it('re-plans an RCF revert on the next tick at a wider margin, with no backoff', async () => {
     const rcfStrikes = createRcfStrikes()
     const { counters, events, backoff, submitCalls } = await runWith({

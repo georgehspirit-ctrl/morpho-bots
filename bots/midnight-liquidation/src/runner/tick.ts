@@ -438,6 +438,21 @@ const passesGates = (plan: LiquidationPlan, out: bigint | null, gates: DepthGate
 }
 
 /**
+ * Loss against the oracle, in bps, from which a failing whole seize is worth probing for a partial.
+ * Below it the sale is priced by the pools' fee and the oracle's offset, not by depth, so a smaller
+ * seize sells at the same rate and fails the same bar: probing it is a read per leg per TTL for
+ * nothing, which on an early-ramp basket is most of what the bot reads.
+ */
+const PARTIAL_MIN_LOSS_BPS = 100n
+
+/** Whether a failing whole seize's reading says depth, not price, is what fails it. */
+const depthBound = (plan: LiquidationPlan, out: bigint | null): boolean => {
+  if (out === null) return true
+  const reference = expectedLoanOut(plan)
+  return reference > 0n && (reference - out) * 10_000n >= reference * PARTIAL_MIN_LOSS_BPS
+}
+
+/**
  * The probe size, as a fraction of a failing whole seize, that decides whether the leg has a partial
  * at all. One reading: when even a sixteenth fails, so does every size in between (see below), and an
  * unfundable leg — every leg early in the LIF ramp — costs one extra read per cache TTL, not a search.
@@ -599,7 +614,8 @@ const prepareRoutes = async (deps: {
             if (
               full === undefined ||
               passesGates(candidate.plan, full, deps.gates) ||
-              state.route.amountIn !== candidate.plan.seizedAssets
+              state.route.amountIn !== candidate.plan.seizedAssets ||
+              !depthBound(candidate.plan, full)
             ) {
               return { full, partial: null }
             }
