@@ -1194,6 +1194,9 @@ export async function runTick(deps: {
     )
   )
   const { kept, dropped } = capPerPosition(scored, planCap)
+  // A position with ANY candidate the budget did not read waits whole: liquidating a read sibling now
+  // could sell the wrong leg (crowd, run 17: TSLA sold while the unread NVDA leg would have netted 4x).
+  const deferredPositions = new Set(scored.filter(candidate => candidate.deferred).map(c => c.label))
   skipPreselected(dropped, 'position_cap')
 
   // A position's best swap-free candidate is exempt from the fall-through bound below, however late it
@@ -1253,9 +1256,9 @@ export async function runTick(deps: {
         counters.siblingSkipped += 1
         continue
       }
-      // The read budget ran out before this candidate's exact reading: it waits a tick rather than be
+      // The read budget ran out before one of this position's readings: it waits a tick rather than be
       // quoted blind at full size. No attempt spent, no backoff, no cooldown.
-      if (candidate.deferred) {
+      if (deferredPositions.has(label)) {
         counters.deferred += 1
         continue
       }
