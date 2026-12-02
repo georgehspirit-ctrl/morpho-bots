@@ -417,9 +417,10 @@ const postMaturityPlan = (input: PlanInput, slot: CollateralSlot): PlanOutcome =
   const bound = capBoundPlan({ slot, cap: effectiveDebt, lif, marginBps: 0, postMaturityMode: true })
   // Close-out: sent repay-exact for the whole debt. Seize-exact would still leave dust, because the
   // LIF rises between sizing and inclusion and a fixed seize then derives a smaller repay (0.01 USDG
-  // of 382 on the fork at maturity+60 s). Repay-exact clears the debt to the unit; the chain derives a
-  // seize at least this plan's (the same floors, at an LIF no lower), the swap sells this plan's seize,
-  // and the exec's trailing sweep hands any extra collateral to the liquidator.
+  // of 382 on the fork at maturity+60 s). Repay-exact clears the debt to the unit. The chain derives
+  // the seize at inclusion — larger as the LIF rises, smaller if the oracle ticks up — so the swap
+  // sells the Executor's whole live balance (quotes.ts sets sellBalance for a close-out), never a
+  // fixed amount that could be short (a revert) or leave collateral behind.
   return bound.plan
     ? sized({ ...bound.plan, repaidUnits: effectiveDebt, closeOut: true })
     : bound

@@ -13,6 +13,7 @@ import { call, multicall } from 'viem/actions'
 
 import type { QuoteParameters, Swap, SwapStep } from '../types'
 
+import { BPS } from '../constants'
 import { QuoteError } from '../types'
 
 /**
@@ -31,7 +32,9 @@ import { QuoteError } from '../types'
  * The best output wins. Execution: v3 through SwapRouter02 `exactInput` (one ERC-20 approval); v4
  * through the UniversalRouter, which pulls through Permit2 (ERC-20 approval to Permit2, then
  * `Permit2.approve` to the router), using this chain's NON-STANDARD `ExactInputSingleParams` that
- * carries a `uint160 sqrtPriceLimitX96` before `hookData`.
+ * carries a `uint160 sqrtPriceLimitX96` before `hookData`. A balance sell (`sellBalance`) instead
+ * splices the live balance into v3's `amountIn`, or for v4 transfers it to the router and settles from
+ * the router's own balance, with no approval at all.
  *
  * Addresses were measured on 4663 (factory(), poolManager() and code read back); they are pinned here
  * because nothing else on this chain names them.
@@ -80,7 +83,38 @@ const QUOTE_TTL_MS = 1_500
  * paid RPC. Capped, the same reads queue instead.
  */
 export const RHC_MAX_CONCURRENT_QUOTES = 6
-const MAX_UINT48 = (1n << 48n) - 1n
+/**
+ * How far under the exact quote the encoded min-out may sit, in bps, before break-even takes over.
+ * The quote is read at the size being sold moments before the send, so this only has to absorb the
+ * blocks between the read and inclusion; encoding break-even itself would hand a sandwich every unit
+ * of the liquidation's margin.
+ */
+export const RHC_SLIPPAGE_BPS = 50n
+/**
+ * The same allowance for a balance sell. The sold amount is whatever the liquidation actually seized,
+ * which can come in ~1% under the size the quote was read at, and the output shrinks with it.
+ */
+export const RHC_BALANCE_SELL_SLIPPAGE_BPS = 150n
+/** UniversalRouter `deadline`, in seconds after `now`: a send stuck longer than this should revert. */
+export const RHC_DEADLINE_SECONDS = 60n
+/**
+ * Permit2 allowance lifetime, in seconds after `now`. The allowance is consumed in the same transaction,
+ * so the expiry is defence in depth: no allowance this venue sets can outlive its send by more than
+ * minutes, whatever the router does with it.
+ */
+export const RHC_PERMIT2_EXPIRY_SECONDS = 300n
+/**
+ * Byte offset of `amountIn` in SwapRouter02 `exactInput` calldata, counted from the selector like every
+ * other balance splice: 4 (selector) + 32 (the head word pointing at the dynamic params tuple) + 64
+ * (the tuple's `path` offset and `recipient` words).
+ */
+export const RHC_V3_AMOUNT_IN_OFFSET = 100n
+// `transfer(recipient, amount)`: the amount word sits after the selector and the address word.
+const ERC20_TRANSFER_AMOUNT_OFFSET = 36n
+/** V4Router `ActionConstants.CONTRACT_BALANCE`: settle with the router's whole balance of the currency. */
+const CONTRACT_BALANCE = 1n << 255n
+/** V4Router `ActionConstants.OPEN_DELTA`: as a swap's `amountIn`, spend the full credit already settled. */
+const OPEN_DELTA = 0n
 const MAX_UINT128 = (1n << 128n) - 1n
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000' as const
 
@@ -173,6 +207,19 @@ const UNIVERSAL_ROUTER_ABI = [
   }
 ] as const
 
+const ERC20_TRANSFER_ABI = [
+  {
+    type: 'function',
+    name: 'transfer',
+    stateMutability: 'nonpayable',
+    inputs: [
+      { name: 'to', type: 'address' },
+      { name: 'amount', type: 'uint256' }
+    ],
+    outputs: [{ name: '', type: 'bool' }]
+  }
+] as const
+
 const PERMIT2_ABI = [
   {
     type: 'function',
@@ -225,6 +272,7 @@ const V4_STATE_VIEW_ABI = [
 /** UniversalRouter command and V4Router actions (Commands.sol / Actions.sol). */
 const V4_SWAP = '0x10' as const
 const ACTION_SWAP_EXACT_IN_SINGLE = '06'
+const ACTION_SETTLE = '0b'
 const ACTION_SETTLE_ALL = '0c'
 const ACTION_TAKE_ALL = '0f'
 
@@ -344,7 +392,34 @@ const quoteCall = (route: RhcRoute, amountIn: bigint) =>
         ]
       } as const)
 
-/** Builds the venue's executable calldata for a chosen route. Pure. */
+/**
+ * The min-out this venue encodes for an exact quote `amountOut` against the break-even `floor`.
+ *
+ * When the pools clear the floor, the bound is the quote less a small slippage allowance, never below
+ * break-even: encoding break-even alone lets anyone who sees the send move the pool and take the whole
+ * margin. When they do not, the bound is the real output, so the quoting layer reports `floor_unmet`
+ * (an economic verdict, never backed off) instead of a transport failure. Pure.
+ */
+export function rhcAmountOutMinimum(args: {
+  amountOut: bigint
+  floor: bigint
+  sellBalance?: boolean
+}): bigint {
+  const { amountOut, floor } = args
+  if (amountOut < floor) return amountOut
+  const bps = args.sellBalance ? RHC_BALANCE_SELL_SLIPPAGE_BPS : RHC_SLIPPAGE_BPS
+  const slipped = amountOut - (amountOut * bps) / BPS
+  return slipped > floor ? slipped : floor
+}
+
+/**
+ * Builds the venue's executable calldata for a chosen route. Pure: `nowSeconds` is chain time, passed
+ * in, because the fork warps the chain far past the wall clock and a host-clock deadline reverts there.
+ *
+ * `sellBalance` sells the Executor's whole live balance of `tokenIn` at execution time instead of the
+ * fixed `amountIn` (which then only sizes the quote and the floor) — for a liquidation whose on-chain
+ * seize is derived by the contract and can differ from the planned one.
+ */
 export function encodeRhcSwap(args: {
   route: RhcRoute
   tokenIn: Address
@@ -352,9 +427,14 @@ export function encodeRhcSwap(args: {
   amountIn: bigint
   amountOutMinimum: bigint
   recipient: Address
-}): Pick<Swap, 'spender' | 'target' | 'callData' | 'preSteps'> {
-  const { route, tokenIn, tokenOut, amountIn, amountOutMinimum, recipient } = args
+  nowSeconds: bigint
+  sellBalance?: boolean
+}): Pick<Swap, 'spender' | 'target' | 'callData' | 'preSteps' | 'amountIn'> {
+  const { route, tokenIn, tokenOut, amountIn, amountOutMinimum, recipient, nowSeconds } = args
+  const sellBalance = args.sellBalance === true
   if (route.kind === 'v3') {
+    // A balance sell splices the live balance over `amountIn`; the encoded value is then only a
+    // placeholder, left at the quoted size so the calldata still decodes to something meaningful.
     return {
       spender: RHC_UNISWAP.swapRouter02,
       target: RHC_UNISWAP.swapRouter02,
@@ -362,37 +442,86 @@ export function encodeRhcSwap(args: {
         abi: SWAP_ROUTER_02_ABI,
         functionName: 'exactInput',
         args: [{ path: route.path, recipient, amountIn, amountOutMinimum }]
-      })
+      }),
+      amountIn: sellBalance
+        ? { source: 'balance', offset: RHC_V3_AMOUNT_IN_OFFSET }
+        : { source: 'fixed', value: amountIn }
     }
   }
-  // v4: SWAP_EXACT_IN_SINGLE, then SETTLE_ALL pays the input through Permit2 from the caller (the
-  // Executor), then TAKE_ALL sends the output to the caller with the floor enforced a second time.
+  const deadline = nowSeconds + RHC_DEADLINE_SECONDS
   const swapParams = encodeAbiParameters(RHC_EXACT_IN_SINGLE, [
     {
       poolKey: route.poolKey,
       zeroForOne: route.zeroForOne,
-      amountIn,
+      // OPEN_DELTA on a balance sell: the swap spends whatever credit the SETTLE before it created.
+      amountIn: sellBalance ? OPEN_DELTA : amountIn,
       amountOutMinimum,
       sqrtPriceLimitX96: 0n,
       hookData: '0x'
     }
   ])
-  const settle = encodeAbiParameters(
-    [{ type: 'address' }, { type: 'uint256' }],
-    [getAddress(tokenIn), amountIn]
-  )
   const take = encodeAbiParameters(
     [{ type: 'address' }, { type: 'uint256' }],
     [getAddress(tokenOut), amountOutMinimum]
   )
-  const actions = `0x${ACTION_SWAP_EXACT_IN_SINGLE}${ACTION_SETTLE_ALL}${ACTION_TAKE_ALL}` as Hex
-  const input = encodeAbiParameters(
-    [{ type: 'bytes' }, { type: 'bytes[]' }],
-    [actions, [swapParams, settle, take]]
+  const execute = (actions: Hex, params: Hex[]): Hex =>
+    encodeFunctionData({
+      abi: UNIVERSAL_ROUTER_ABI,
+      functionName: 'execute',
+      args: [
+        V4_SWAP,
+        [encodeAbiParameters([{ type: 'bytes' }, { type: 'bytes[]' }], [actions, params])],
+        deadline
+      ]
+    })
+
+  if (sellBalance) {
+    // The live balance is pushed to the router first, then SETTLE (payerIsUser = false) pays the pool
+    // from the router's own CONTRACT_BALANCE, the swap spends the full credit, and TAKE_ALL sends the
+    // output to the caller with the floor enforced a second time. No ERC-20 approval and no Permit2
+    // allowance is ever set, so nothing can be left standing; the transfer and the execute are calls
+    // of one Executor callback, so the router never holds the balance across transactions.
+    const transferStep: SwapStep = {
+      tokenIn: getAddress(tokenIn),
+      tokenOut: getAddress(tokenIn),
+      target: getAddress(tokenIn),
+      value: 0n,
+      callData: encodeFunctionData({
+        abi: ERC20_TRANSFER_ABI,
+        functionName: 'transfer',
+        args: [RHC_UNISWAP.universalRouter, 0n] // overwritten with the live balance by the placeholder
+      }),
+      amountIn: { source: 'balance', offset: ERC20_TRANSFER_AMOUNT_OFFSET }
+    }
+    const settle = encodeAbiParameters(
+      [{ type: 'address' }, { type: 'uint256' }, { type: 'bool' }],
+      [getAddress(tokenIn), CONTRACT_BALANCE, false]
+    )
+    // No `spender`: the router is paid by the transfer, so the swap step must carry no approve pair.
+    return {
+      target: RHC_UNISWAP.universalRouter,
+      callData: execute(`0x${ACTION_SETTLE}${ACTION_SWAP_EXACT_IN_SINGLE}${ACTION_TAKE_ALL}` as Hex, [
+        settle,
+        swapParams,
+        take
+      ]),
+      // The execute calldata names no amount (CONTRACT_BALANCE, OPEN_DELTA), so there is nothing to
+      // splice into it; the transfer pre-step carries the live balance.
+      amountIn: { source: 'fixed', value: amountIn },
+      preSteps: [transferStep]
+    }
+  }
+
+  // v4: SWAP_EXACT_IN_SINGLE, then SETTLE_ALL pays the input through Permit2 from the caller (the
+  // Executor), then TAKE_ALL sends the output to the caller with the floor enforced a second time.
+  const settleAll = encodeAbiParameters(
+    [{ type: 'address' }, { type: 'uint256' }],
+    [getAddress(tokenIn), amountIn]
   )
   // Permit2 allowance for exactly this amount: SETTLE_ALL consumes all of it, so nothing is left
-  // standing once the transaction ends. The ERC-20 approval to Permit2 is the swap step's own
-  // approvePair (spender = Permit2), which the Executor also zeroes before setting.
+  // standing once the transaction ends, and the expiry is minutes, not forever (see
+  // RHC_PERMIT2_EXPIRY_SECONDS). The ERC-20 approval to Permit2 is the swap step's own approvePair
+  // (spender = Permit2), which the Executor also zeroes before setting.
   const permitStep: SwapStep = {
     tokenIn: getAddress(tokenIn),
     tokenOut: getAddress(tokenIn),
@@ -401,18 +530,24 @@ export function encodeRhcSwap(args: {
     callData: encodeFunctionData({
       abi: PERMIT2_ABI,
       functionName: 'approve',
-      args: [getAddress(tokenIn), RHC_UNISWAP.universalRouter, amountIn, Number(MAX_UINT48)]
+      args: [
+        getAddress(tokenIn),
+        RHC_UNISWAP.universalRouter,
+        amountIn,
+        Number(nowSeconds + RHC_PERMIT2_EXPIRY_SECONDS)
+      ]
     }),
     amountIn: { source: 'fixed', value: amountIn }
   }
   return {
     spender: RHC_UNISWAP.permit2,
     target: RHC_UNISWAP.universalRouter,
-    callData: encodeFunctionData({
-      abi: UNIVERSAL_ROUTER_ABI,
-      functionName: 'execute',
-      args: [V4_SWAP, [input], MAX_UINT48]
-    }),
+    callData: execute(`0x${ACTION_SWAP_EXACT_IN_SINGLE}${ACTION_SETTLE_ALL}${ACTION_TAKE_ALL}` as Hex, [
+      swapParams,
+      settleAll,
+      take
+    ]),
+    amountIn: { source: 'fixed', value: amountIn },
     preSteps: [permitStep]
   }
 }
@@ -423,7 +558,10 @@ export type RhcUniswapVenue = {
    * route above, read from the chain at `latest`. `null` when no route fills any of it.
    */
   bestRoute: (tokenIn: Address, tokenOut: Address, amountIn: bigint) => Promise<RhcBestRoute | null>
-  /** Firm quote in the shared {@link Swap} shape, with break-even encoded as the on-chain floor. */
+  /**
+   * Firm quote in the shared {@link Swap} shape. The on-chain floor is {@link rhcAmountOutMinimum}:
+   * the quote less slippage, never under break-even.
+   */
   quote: (params: QuoteParameters) => Promise<Swap>
   /**
    * How many eth_calls one uncached {@link RhcUniswapVenue.bestRoute} read of this pair costs: its
@@ -607,23 +745,27 @@ export function createRhcUniswapVenue(deps: {
     async quote(params) {
       const best = await bestRoute(params.tokenIn, params.tokenOut, params.amountIn)
       if (!best) throw new QuoteError('no_route', 'uniswap-rhc: no pool fills this size')
-      const floor = params.minAcceptableAmountOut
-      // Break-even is the encoded floor whenever the pools can pay it. When they cannot, the quote is
-      // still returned with its real output as the bound, so the quoting layer reports `floor_unmet`
-      // (an economic verdict, never backed off) instead of a transport failure.
-      const amountOutMinimum = best.amountOut >= floor ? floor : best.amountOut
+      // A balance sell is still quoted and floored at `params.amountIn`, the planned seize: that is
+      // the size the repay was derived from, and the wider slippage covers a seize that lands under it.
+      const amountOutMinimum = rhcAmountOutMinimum({
+        amountOut: best.amountOut,
+        floor: params.minAcceptableAmountOut,
+        sellBalance: params.sellBalance
+      })
       const encoded = encodeRhcSwap({
         route: best.route,
         tokenIn: params.tokenIn,
         tokenOut: params.tokenOut,
         amountIn: params.amountIn,
         amountOutMinimum,
-        recipient: params.executor
+        recipient: params.executor,
+        // Chain time when the caller has it; the host clock only as a fallback (see QuoteParameters).
+        nowSeconds: params.nowSeconds ?? BigInt(Math.floor(Date.now() / 1000)),
+        sellBalance: params.sellBalance
       })
       return {
         ...encoded,
         value: 0n,
-        amountIn: { source: 'fixed', value: params.amountIn },
         expectedAmountOut: best.amountOut,
         amountOutMinimum,
         minOutSource: 'venue',

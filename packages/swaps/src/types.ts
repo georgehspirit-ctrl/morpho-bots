@@ -51,6 +51,19 @@ export type QuoteParameters = TokenInDecimals & {
    * report the bound faithfully instead of reconstructing it — see {@link Swap.minOutSource}.
    */
   minAcceptableAmountOut: bigint
+  /**
+   * Sell the Executor's WHOLE live `tokenIn` balance at execution time rather than exactly
+   * {@link QuoteParameters.amountIn}, which still sizes the quote and the floor. For a liquidation
+   * whose seize the contract derives on chain (a repay-exact close-out), so the amount held at swap
+   * time can differ from the planned one. Only venues that can bind their input to the live balance
+   * honour it (`uniswap-rhc`); the others sell the fixed amount, and a shortfall fails in `simulate()`.
+   */
+  sellBalance?: boolean
+  /**
+   * Chain time in seconds, for the deadlines and allowance expiries a venue encodes. The host clock is
+   * wrong on a fork, which warps chain time far ahead of it; a venue falls back to it only when absent.
+   */
+  nowSeconds?: bigint
 }
 
 /**
@@ -59,8 +72,11 @@ export type QuoteParameters = TokenInDecimals & {
  * to know how the on-chain input amount is bound (`amountIn`).
  */
 export type Swap = {
-  /** ERC20 `approve` target for `tokenIn`. */
-  spender: Address
+  /**
+   * ERC20 `approve` target for `tokenIn`. Absent when the swap call pulls nothing from the Executor
+   * (a pre-step already transferred the input to the router), so no approve pair is emitted.
+   */
+  spender?: Address
   /** Swap call target (often === spender). */
   target: Address
   /** Native value to forward (0 for ERC20 → ERC20). */
@@ -87,7 +103,8 @@ export type Swap = {
   minOutSource: 'venue' | 'derived'
   /**
    * Calls the venue needs BEFORE its swap call, in order: a Permit2 allowance for a router that pulls
-   * through Permit2. Each is an ordinary {@link SwapStep}, so it carries its own approval if any.
+   * through Permit2, or a transfer of the live balance to a router that settles from its own balance.
+   * Each is an ordinary {@link SwapStep}, so it carries its own approval and balance splice if any.
    */
   preSteps?: SwapStep[]
   /** Which route a multi-route venue chose (`v3:3000`, `v4:3000/60`, ...). Logging only. */

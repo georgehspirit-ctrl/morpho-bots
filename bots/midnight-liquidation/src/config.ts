@@ -135,6 +135,8 @@ type ChainDefaults = {
    * so 100_000 reads as $0.10. Re-derive it before pointing this bot at an 18-decimal loan token.
    */
   minSurplusUnits: bigint
+  /** `MIN_SURPLUS_BPS` default: the surplus over break-even a firm quote must clear, in bps. */
+  minSurplusBps: number
   /**
    * `DISCOVERY_FROM_BLOCK` — first block of the on-chain borrower scan; `null` runs API-only.
    *
@@ -194,6 +196,7 @@ const CHAIN_MAP: Record<number, ChainConfig> = {
       // 0 preserves upstream behaviour on Base, where this gate did not exist and gas economics were
       // never measured for it. Set it deliberately per chain rather than inheriting a guess.
       minSurplusUnits: 0n,
+      minSurplusBps: 0,
       // Morpho indexes Base, so the candidates endpoint is authoritative there and a redundant log
       // scan would only add RPC load.
       onchainFromBlock: null
@@ -220,6 +223,7 @@ const CHAIN_MAP: Record<number, ChainConfig> = {
       seizeCapMarginBps: 60,
       // Unmeasured here too; mainnet gas would demand a far larger floor than either L2.
       minSurplusUnits: 0n,
+      minSurplusBps: 0,
       onchainFromBlock: null
     })
   },
@@ -246,6 +250,9 @@ const CHAIN_MAP: Record<number, ChainConfig> = {
       // loan-as-collateral slot at 98% LLTV caps maxLif at ~1.006, so a 28-unit position can only ever
       // yield ~0.168 — which is why this is $0.10 and not a rounder, larger number.
       minSurplusUnits: 100_000n,
+      // 30 bps over break-even on the exact quote, on top of the net-after-gas floor: with an LIF a few
+      // bps over 1 and gas a few cents, a 0 bps bar let a sale net about nothing, every 40 s.
+      minSurplusBps: 30,
       // Morpho indexes nothing on 4663, so this is the ONLY real borrower source on this chain.
       // A full scan from genesis: the whole Midnight history here is three Take events.
       onchainFromBlock: 0n
@@ -300,6 +307,7 @@ const DEFAULT_QUOTE_TIMEOUT_MS = 2500
 const DEFAULT_HTTP_RPS = 2 // per-venue token-bucket refill; 1inch free tier is 1 RPS — set HTTP_RPS=1
 const DEFAULT_HTTP_BURST = 5
 const DEFAULT_HTTP_MAX_RETRIES = 2
+const DEFAULT_LIQUIDATION_GAS_ESTIMATE = 1_200_000n
 const DEFAULT_MAX_ROUTE_IMPACT_BPS = 500 // reject an aggregator route >5% below the oracle reference
 // Slippage for the Pendle PT → underlying unwrap hop; a property of the unwrapper, not of any venue
 // entry (the underlying's entry isn't known until after resolution). Keep well under
@@ -315,7 +323,7 @@ const DEFAULT_HEADROOM_FLOOR_BPS = 3
 // Pure break-even on both chains: at 0 the profitability gate compares two contract-derived
 // quantities and carries no tuned value, so it can only reject plans that would have reverted
 // on-chain. Deliberately NOT a per-chain value — it does not encode gas.
-const DEFAULT_MIN_SURPLUS_BPS = 0
+
 // Opt-in per-position cooldown (ms) after a liquidation attempt fails to produce a submittable tx
 // (no route / quote failure / sim revert). 0 disables it — the default, so existing deployments
 // re-attempt every tick as before.
@@ -369,7 +377,13 @@ export type QuotingConfig = {
   minSurplusUnits: bigint
   backoffBaseBlocks: bigint
   backoffMaxBlocks: bigint
-  /** The on-chain venue's exact depth readings (see `createExactReader`). */
+  /**
+   * LIQUIDATION_GAS_ESTIMATE - gas one liquidation is priced at in every net-after-gas gate (seize,
+   * swap in the callback, repay, sweeps). Priced at the tick gas price; an over-estimate only makes
+   * the bot decline marginal sales.
+   */
+  gasEstimateUnits: bigint
+  /** The on-chain venue exact depth readings (see createExactReader). */
   exactReads: {
     /** `EXACT_QUOTE_TTL_MS` — reuse of one (leg, size bucket) reading. */
     ttlMs: number
@@ -863,7 +877,7 @@ export function loadConfig(
       min: 0,
       max: 10_000
     }),
-    minSurplusBps: intEnv(env, 'MIN_SURPLUS_BPS', DEFAULT_MIN_SURPLUS_BPS, {
+    minSurplusBps: intEnv(env, 'MIN_SURPLUS_BPS', defaults.minSurplusBps, {
       min: 0,
       max: 10_000
     }),
@@ -874,6 +888,9 @@ export function loadConfig(
     }),
     backoffBaseBlocks: bigintEnv(env, 'BACKOFF_BASE_BLOCKS', defaults.backoffBaseBlocks),
     backoffMaxBlocks: bigintEnv(env, 'BACKOFF_MAX_BLOCKS', defaults.backoffMaxBlocks),
+    gasEstimateUnits: bigintEnv(env, 'LIQUIDATION_GAS_ESTIMATE', DEFAULT_LIQUIDATION_GAS_ESTIMATE, {
+      min: 21_000n
+    }),
     exactReads: {
       ttlMs: intEnv(env, 'EXACT_QUOTE_TTL_MS', EXACT_QUOTE_TTL_MS, { min: 0, max: 600_000 }),
       bucketBits: intEnv(env, 'EXACT_QUOTE_BUCKET_BITS', EXACT_QUOTE_BUCKET_BITS, {

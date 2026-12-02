@@ -57,6 +57,12 @@ export function composeQuoting(deps: {
   excludeCollaterals: readonly Address[]
   /** On-chain venues built over the bot's own client (`uniswap-rhc` on 4663). */
   local?: LocalVenues
+  /**
+   * Loan-token units added on top of break-even in the floor handed to the venues, so a quote that
+   * only covers the repay is refused rather than broadcast for a liquidation that earns nothing.
+   * Default 0n (break-even).
+   */
+  minProfitUnits?: bigint
   logger: Logger
 }): {
   quoteFor: (plan: LiquidationPlan, out: LensOut, label: string) => Promise<QuoteOutcome>
@@ -75,7 +81,16 @@ export function composeQuoting(deps: {
     label: string
   ) => Promise<{ pair: VenuePair; amountIn: bigint } | null>
 } {
-  const { selector, excludeCollaterals, logger, executor, unwrappers, ...rest } = deps
+  // `minProfitUnits` is this adapter's own, so it is taken out before `rest` reaches the package.
+  const {
+    selector,
+    excludeCollaterals,
+    logger,
+    executor,
+    unwrappers,
+    minProfitUnits = 0n,
+    ...rest
+  } = deps
   const excluded = (token: Address) =>
     excludeCollaterals.some(candidate => isAddressEqual(candidate, token))
   const { quoteFor: quoteRequest } = composeMultiVenueQuoting({
@@ -140,7 +155,13 @@ export function composeQuoting(deps: {
         // Break-even, straight off the plan: the repay `liquidate` will pull for this seize at the LIF
         // the plan was sized at. Read rather than recomputed — the matured-and-unhealthy branch picks a
         // mode by surplus, so the LIF is not recoverable from `postMaturityMode` or from chain time.
-        minAcceptableAmountOut: plan.impliedRepaidUnits,
+        // The operator's minimum profit sits on top, so the floor is repay + min profit.
+        minAcceptableAmountOut: plan.impliedRepaidUnits + minProfitUnits,
+        // A close-out is sent repay-exact, so the chain derives the seize and the swap must sell what
+        // was actually seized, not the planned amount.
+        sellBalance: plan.closeOut === true,
+        // Chain time from the lens: the fork warps it far past the host clock.
+        nowSeconds: out.blockTimestamp,
         id: label,
         candidate: candidateOf(plan)
       })

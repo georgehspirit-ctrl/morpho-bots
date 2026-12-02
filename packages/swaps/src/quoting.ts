@@ -165,6 +165,10 @@ export type QuoteRequest = {
   minAcceptableAmountOut: bigint
   /** `collateralToken` decimals — required only for decimal-denominated venues (LiquidSwap). */
   tokenInDecimals?: number
+  /** Forwarded to the venue as {@link QuoteParameters.sellBalance}. */
+  sellBalance?: boolean
+  /** Chain time, forwarded to the venue as {@link QuoteParameters.nowSeconds}. */
+  nowSeconds?: bigint
   /** The position's correlation id — threaded into log events only, never parsed. */
   id?: string
   /**
@@ -381,7 +385,11 @@ async function firmQuoteVenue(args: {
     referenceAmountOut,
     // The request's decimals describe the RAW collateral; after an unwrap they would mislabel
     // the underlying, so they are only forwarded on the direct (no-unwrap) path.
-    tokenInDecimals: steps.length === 0 ? request.tokenInDecimals : undefined
+    tokenInDecimals: steps.length === 0 ? request.tokenInDecimals : undefined,
+    // Both hold after unwraps too: the live balance of the unwrapped token is what the chain hands
+    // the swap, and chain time does not depend on the path.
+    sellBalance: request.sellBalance,
+    nowSeconds: request.nowSeconds
   })
 
   const quote = async (params: QuoteParameters) =>

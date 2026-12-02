@@ -23,6 +23,7 @@ import {
   createPendlePtUnwrapper,
   createRateLimitedClient,
   createRhcUniswapVenue,
+  RHC_UNISWAP,
   createVenueSelector,
   PENDLE_CHAIN_IDS,
   priceByVenue
@@ -223,6 +224,25 @@ async function main() {
       })
     : null
   const rcfStrikes = createRcfStrikes()
+  // One liquidation's gas in loan-token units: the estimate at this block's fee, priced through the
+  // same pools (0.01 WETH -> loan token, re-read once a minute). With no on-chain venue or no WETH
+  // route it prices at zero, and the gates fall back to the surplus floors alone.
+  const ethPrice = new Map<string, { at: number; per: bigint | null }>()
+  const ETH_PROBE = 10n ** 16n
+  const gasCost = async (loanToken: Address): Promise<bigint> => {
+    if (!rhcUniswap) return 0n
+    const key = loanToken.toLowerCase()
+    let price = ethPrice.get(key)
+    if (!price || Date.now() - price.at > 60_000) {
+      const best = await rhcUniswap.bestRoute(RHC_UNISWAP.weth, loanToken, ETH_PROBE)
+      price = { at: Date.now(), per: best?.amountOut ?? null }
+      ethPrice.set(key, price)
+    }
+    if (price.per === null) return 0n
+    const fee = (await signer.getBaseFee()) + config.priorityFeeWei
+    const gasPrice = fee > config.maxFeeWei ? config.maxFeeWei : fee
+    return (config.quoting.gasEstimateUnits * gasPrice * price.per) / ETH_PROBE
+  }
   const venueSelector = createVenueSelector({
     venues: venues.filter(venue => venue !== 'uniswap-rhc'),
     chainId: config.chainId,
@@ -268,6 +288,9 @@ async function main() {
     unwrappers,
     excludeCollaterals: config.venues.excludeCollaterals,
     local: rhcUniswap ? { 'uniswap-rhc': rhcUniswap } : {},
+    // The venue floor is repay plus the same $0.10 the gates ask, so min-out never admits a sale
+    // that nets less.
+    minProfitUnits: config.quoting.minSurplusUnits,
     logger
   })
   const backoff = createBackoff({
@@ -526,6 +549,7 @@ async function main() {
         return { sent: true }
       },
       rcfStrikes,
+      gasCost,
       rampBackoffMaxBlocks: config.quoting.backoffBaseBlocks,
       backoff,
       cooldown,

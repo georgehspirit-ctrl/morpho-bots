@@ -36,6 +36,8 @@ export type TickExactReads = {
   read: (pair: VenuePair, amountIn: bigint) => Promise<bigint | null | undefined>
   /** eth_calls spent so far this tick. */
   spent: () => number
+  /** When the reading that serves (pair, amountIn) was taken (ms epoch), if one is cached. */
+  readAt?: (pair: VenuePair, amountIn: bigint) => number | undefined
 }
 
 export type ExactReader = { beginTick: () => TickExactReads }
@@ -78,6 +80,10 @@ export const createExactReader = (
       for (const [key, entry] of cache) if (started - entry.at >= ttlMs) cache.delete(key)
       return {
         spent: () => spent,
+        readAt: (pair, amountIn) =>
+          cache.get(
+            `${getAddress(pair.collateral)}:${getAddress(pair.loan)}:${bucketUp(amountIn, bits)}`
+          )?.at,
         read: async (pair, amountIn) => {
           if (amountIn <= 0n) return null
           const upper = bucketUp(amountIn, bits)

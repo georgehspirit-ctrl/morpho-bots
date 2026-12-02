@@ -55,6 +55,7 @@ const expectCounterIdentities = (c: Record<string, number>) => {
       c.backoffSkipped! +
       c.siblingSkipped! +
       c.preselectSkipped! +
+      c.deferred! +
       c.noSwapPath! +
       c.quoteFailed! +
       c.quoteUnprofitable! +
@@ -237,7 +238,7 @@ function runWith(opts: {
   /** Overrides the per-position candidate cap, to exercise truncation below the protocol ceiling. */
   planCap?: (activeLegs: number) => number
   /** Models the on-chain venue's exact reading, keyed by the collateral token sold. */
-  exactOut?: (pair: VenuePair, amountIn: bigint) => Promise<bigint | null>
+  exactOut?: (pair: VenuePair, amountIn: bigint) => Promise<bigint | null | undefined>
   /** Absolute surplus floor passed to sizing (BOTS-81). */
   minSurplusUnits?: bigint
   /** The route-quality bound the exact reading is gated on. */
@@ -246,6 +247,8 @@ function runWith(opts: {
   rcfStrikes?: RcfStrikes
   /** Ramp bound on a post-maturity backoff. */
   rampBackoffMaxBlocks?: bigint
+  /** One liquidation gas cost in loan units. */
+  gasCost?: (loanToken: Address) => Promise<bigint>
   /** Base margin passed to sizing (default 0). */
   seizeCapMarginBps?: number
 }) {
@@ -323,6 +326,7 @@ function runWith(opts: {
     planCap: opts.planCap,
     rcfStrikes: opts.rcfStrikes,
     rampBackoffMaxBlocks: opts.rampBackoffMaxBlocks,
+    gasCost: opts.gasCost,
     minSurplusUnits: opts.minSurplusUnits ?? 0n,
     discover: async () => {
       if (opts.discoverError) throw opts.discoverError
@@ -1610,15 +1614,15 @@ describe('runTick', () => {
       expectCounterIdentities(counters)
     })
 
-    it('falls open to gross ordering, with no new cutoff, when the curve is cold', async () => {
+    it('falls open to gross ordering, keeping the attempt bound, when the curve is cold', async () => {
       const out = multiSlot({ surpluses: [100, 80, 60] })
       const { counters, events, quoteCalls } = await runWith({
         out,
         quoteOutcome: { kind: 'failed', reason: 'no_route' }
       })
-      expect(builtIndexes(events)).toEqual([1, 2, 3])
-      expect(quoteCalls()).toBe(3)
-      expect(counters).toMatchObject({ candidates: 3, preselectSkipped: 0, quoteFailed: 3 })
+      expect(builtIndexes(events)).toEqual([1, 2])
+      expect(quoteCalls()).toBe(2)
+      expect(counters).toMatchObject({ candidates: 3, preselectSkipped: 1, quoteFailed: 2 })
       expectCounterIdentities(counters)
     })
 
@@ -1633,8 +1637,8 @@ describe('runTick', () => {
         clampedRoutes: true,
         quoteOutcome: { kind: 'failed', reason: 'no_route' }
       })
-      expect(builtIndexes(clamped.events)).toEqual([1, 2, 3])
-      expect(clamped.counters).toMatchObject({ preselectSkipped: 0, quoteFailed: 3 })
+      expect(builtIndexes(clamped.events)).toEqual([1, 2])
+      expect(clamped.counters).toMatchObject({ preselectSkipped: 1, quoteFailed: 2 })
 
       const trusted = await runWith({
         out,
@@ -1657,8 +1661,8 @@ describe('runTick', () => {
         routeCostAgeMs: MAX_COST_LEVEL_AGE_MS + 1,
         quoteOutcome: { kind: 'failed', reason: 'no_route' }
       })
-      expect(builtIndexes(stale.events)).toEqual([1, 2, 3])
-      expect(stale.counters).toMatchObject({ preselectSkipped: 0, quoteFailed: 3 })
+      expect(builtIndexes(stale.events)).toEqual([1, 2])
+      expect(stale.counters).toMatchObject({ preselectSkipped: 1, quoteFailed: 2 })
     })
 
     it('falls open the same way when the curve ranked only SOME enabled venues', async () => {
@@ -1673,8 +1677,8 @@ describe('runTick', () => {
         venues: ['0x', '1inch'], // the stub curve only ever ranks `0x`
         quoteOutcome: { kind: 'failed', reason: 'no_route' }
       })
-      expect(builtIndexes(partial.events)).toEqual([1, 2, 3])
-      expect(partial.counters).toMatchObject({ preselectSkipped: 0, quoteFailed: 3 })
+      expect(builtIndexes(partial.events)).toEqual([1, 2])
+      expect(partial.counters).toMatchObject({ preselectSkipped: 1, quoteFailed: 2 })
     })
 
     it('leaves a position whose loan token is unpriced on gross ordering', async () => {
@@ -1945,18 +1949,19 @@ describe('runTick — depth, RCF and ramp', () => {
   const builtSeizes = (events: { event: string; fields?: Record<string, unknown> }[]) =>
     events.filter(e => e.event === 'plan.built').map(e => e.fields?.seizedAssets as bigint)
 
-  it('liquidates a leg its pools cannot absorb whole in part, at the most the gate allows', async () => {
-    // The default reading seizes 1100 of a 5000 slot at price 1. This pool loses a/20000 of every
-    // unit at size a, so the whole seize lands 5.5% under the oracle — past the 5% bound — and the
-    // largest size inside it is ~1000 (a few units over, where the fixture's integer loss floors).
+  it('liquidates a leg its pools cannot absorb whole in part, at the size that nets most', async () => {
+    // The default reading seizes 1100 of a 5000 slot at price 1, repaying a/1.1. This pool loses
+    // a/20000 of every unit at size a, so the whole seize lands 5.5% under the oracle (past the 5%
+    // bound) and net a - a^2/20000 - a/1.1 peaks at a = 909, inside the bound: that is the size, not
+    // the ~1000 where the bound itself binds.
     const exactOut = async (_pair: VenuePair, amountIn: bigint) =>
       amountIn - (amountIn * amountIn) / 20_000n
     const { counters, events, submitCalls } = await runWith({ exactOut, maxRouteImpactBps: 500 })
     const resized = events.find(e => e.event === 'plan.resized')?.fields
     expect(resized).toMatchObject({ seizedAssets: 1100n })
     const seize = resized?.resizedAssets as bigint
-    expect(seize).toBeLessThanOrEqual(1010n)
-    expect(seize).toBeGreaterThan(930n)
+    expect(seize).toBeLessThanOrEqual(960n)
+    expect(seize).toBeGreaterThan(860n)
     expect(builtSeizes(events)).toEqual([seize])
     expect(submitCalls()).toBe(1)
     expect(counters.submitted).toBe(1)
@@ -2013,6 +2018,48 @@ describe('runTick — depth, RCF and ramp', () => {
     const [widenedSeize] = builtSeizes(widened.events)
     expect(widenedSeize).toBeLessThan(baseSeize as bigint)
     // A broadcast clears the strike.
+    expect(rcfStrikes.marginBps(LABEL, 30)).toBe(30)
+  })
+
+  it('declines a sale whose firm quote nets under the floor after gas', async () => {
+    // Out 2000 against a 1000 repay passes break-even; a 1001-unit gas bill leaves -1.
+    const { counters, events, submitCalls } = await runWith({ gasCost: async () => 1001n })
+    expect(submitCalls()).toBe(0)
+    expect(counters.quoteUnprofitable).toBe(1)
+    expect(events.find(e => e.event === 'quote.unprofitable')?.fields).toMatchObject({
+      gasCost: 1001n,
+      netAfterGas: -1n
+    })
+  })
+
+  it('defers a candidate the read budget did not cover, with no quote and no backoff', async () => {
+    const { counters, quoteCalls, backoff } = await runWith({ exactOut: async () => undefined })
+    expect(counters.deferred).toBe(1)
+    expect(quoteCalls()).toBe(0)
+    expect(backoff.shouldSkip(LABEL, 101n)).toBe(false)
+    expectCounterIdentities(counters)
+  })
+
+  it('never backs a position off for a depth no_route when the on-chain venue is wired', async () => {
+    const { backoff } = await runWith({
+      exactOut: async (_pair: VenuePair, amountIn: bigint) => amountIn * 2n,
+      quoteOutcome: { kind: 'failed', reason: 'no_route' }
+    })
+    expect(backoff.shouldSkip(LABEL, 101n)).toBe(false)
+  })
+
+  it('backs off normally once RCF strikes have the margin at its maximum, and lets strikes decay', async () => {
+    let now = 0
+    const rcfStrikes = createRcfStrikes({ now: () => now })
+    for (let i = 0; i < 4; i++) rcfStrikes.strike(LABEL, 30)
+    expect(rcfStrikes.marginBps(LABEL, 30)).toBe(2000)
+    const { backoff } = await runWith({
+      simulateResult: { status: 'revert', reason: 'rcf', revertData: RCF_SELECTOR },
+      rcfStrikes,
+      seizeCapMarginBps: 30
+    })
+    expect(backoff.shouldSkip(LABEL, 101n)).toBe(true)
+    now = 11 * 60_000
     expect(rcfStrikes.marginBps(LABEL, 30)).toBe(30)
   })
 

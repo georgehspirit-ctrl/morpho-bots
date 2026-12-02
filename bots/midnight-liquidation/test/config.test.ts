@@ -48,6 +48,7 @@ const CHAIN_MAP: Record<number, ChainConfig> = {
       maxGasLimit: 15_000_000n,
       seizeCapMarginBps: 30,
       minSurplusUnits: 0n,
+      minSurplusBps: 0,
       onchainFromBlock: null,
       backoffBaseBlocks: 2n,
       backoffMaxBlocks: 64n
@@ -497,6 +498,13 @@ describe('loadConfig', () => {
       /ENABLE_RIALTO=true needs RIALTO_API_KEY/
     )
     expect(() => rhc({ ENABLE_UNISWAP_RHC: 'false' })).toThrow(/No venues enabled/)
+  })
+
+  it('asks 30 bps over break-even on 4663 and prices gas at 1.2M units by default', () => {
+    const rhc = loadConfig(baseEnv({ CHAIN_ID: '4663' })).quoting
+    expect(rhc.minSurplusBps).toBe(30)
+    expect(rhc.gasEstimateUnits).toBe(1_200_000n)
+    expect(loadConfig(baseEnv(), deps).quoting.minSurplusBps).toBe(0)
   })
 
   it('never enables Rialto on its key alone', () => {
