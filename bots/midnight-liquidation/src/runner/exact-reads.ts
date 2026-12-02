@@ -71,13 +71,22 @@ export const createExactReader = (
   const bits = options.bucketBits ?? EXACT_QUOTE_BUCKET_BITS
   const budget = options.budgetPerTick ?? EXACT_READS_PER_TICK
   const now = options.now ?? (() => Date.now())
-  const cache = new Map<string, { at: number; value: Promise<bigint | null | typeof SKIPPED> }>()
+  // An entry lives for the TTL and at least two ticks: on a slow RPC a tick can outlast the TTL, and a
+  // backlog the budget spreads over several ticks must not lose what the previous tick read.
+  const cache = new Map<
+    string,
+    { at: number; tick: number; value: Promise<bigint | null | typeof SKIPPED> }
+  >()
+  let tick = 0
+  const alive = (entry: { at: number; tick: number }, at: number) =>
+    at - entry.at < ttlMs || tick - entry.tick < 2
 
   return {
     beginTick: () => {
+      tick += 1
       let spent = 0
       const started = now()
-      for (const [key, entry] of cache) if (started - entry.at >= ttlMs) cache.delete(key)
+      for (const [key, entry] of cache) if (!alive(entry, started)) cache.delete(key)
       return {
         spent: () => spent,
         readAt: (pair, amountIn) =>
@@ -96,7 +105,7 @@ export const createExactReader = (
               spent += cost
               return (await source.bestRoute(pair.collateral, pair.loan, upper))?.amountOut ?? null
             })()
-            const created = { at: now(), value }
+            const created = { at: now(), tick, value }
             cache.set(key, created)
             // A failed or unbudgeted read is not an answer to serve the next caller.
             value.then(
@@ -110,7 +119,7 @@ export const createExactReader = (
             return created
           }
           const cached = cache.get(key)
-          const entry = cached && now() - cached.at < ttlMs ? cached : fresh()
+          const entry = cached && alive(cached, now()) ? cached : fresh()
           const atUpper = await entry.value
           if (atUpper === SKIPPED) return undefined
           if (atUpper === null) return null
