@@ -9,7 +9,7 @@ import {
   getAddress,
   keccak256
 } from 'viem'
-import { call, multicall } from 'viem/actions'
+import { call, getBlock, multicall } from 'viem/actions'
 
 import type { QuoteParameters, Swap, SwapStep } from '../types'
 
@@ -752,6 +752,14 @@ export function createRhcUniswapVenue(deps: {
         floor: params.minAcceptableAmountOut,
         sellBalance: params.sellBalance
       })
+      // The deadline counts from the head at ENCODING time, not from when the tick read the lens: the
+      // reads above can take long on a cold RPC (minutes on the fork, run 16), and a deadline taken
+      // before them had passed by the time the simulation ran. One block read per firm quote.
+      const head = await tryCatch(getBlock(deps.client, { blockTag: 'latest' }))
+      const wall = BigInt(Math.floor(Date.now() / 1000))
+      const nowSeconds = [head.data?.timestamp ?? 0n, params.nowSeconds ?? 0n, wall].reduce((a, b) =>
+        a > b ? a : b
+      )
       const encoded = encodeRhcSwap({
         route: best.route,
         tokenIn: params.tokenIn,
@@ -759,8 +767,7 @@ export function createRhcUniswapVenue(deps: {
         amountIn: params.amountIn,
         amountOutMinimum,
         recipient: params.executor,
-        // Chain time when the caller has it; the host clock only as a fallback (see QuoteParameters).
-        nowSeconds: params.nowSeconds ?? BigInt(Math.floor(Date.now() / 1000)),
+        nowSeconds,
         sellBalance: params.sellBalance
       })
       return {
