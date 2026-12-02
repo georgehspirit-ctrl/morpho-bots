@@ -37,7 +37,11 @@ import type { Market } from './execution/encode-call'
 import type { LiquidationPlan } from './sizing/plan'
 
 import { BLOCK_POLL_MS, loadConfig } from './config'
-import { LISTED_MARKETS_MAX_AGE_MS, TOKEN_PRICES_REFRESH_MS } from './constants'
+import {
+  LIQUIDATION_GAS_HEADROOM_BPS,
+  LISTED_MARKETS_MAX_AGE_MS,
+  TOKEN_PRICES_REFRESH_MS
+} from './constants'
 import {
   createApiCandidateSource,
   discoverBorrowers,
@@ -84,6 +88,10 @@ async function main() {
       maxGasLimit: config.maxGasLimit,
       maxDataBytes: DEFAULT_MAX_DATA_BYTES
     },
+    // Signed at the bare estimate, a liquidation ran out of gas at inclusion on the fork (lb-fork-liq
+    // fe4057b2: the spUSDG redeem used 336,311 of 336,377, the 9th crowd sale 528,090 of 528,101,
+    // where a success uses ~84-89% of its estimate), so every one is signed with headroom over it.
+    gasHeadroomBps: LIQUIDATION_GAS_HEADROOM_BPS,
     logger
   })
   const eoa = signer.account.address

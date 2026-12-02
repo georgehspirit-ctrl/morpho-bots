@@ -62,3 +62,12 @@ export const MAX_PRESELECTED_CANDIDATES_PER_POSITION = 2
  * sizing never depends on the swap-quoting package.
  */
 export const BPS = 10_000n
+
+/**
+ * Gas signed over the node's estimate for a liquidation, in bps (+25%). The estimate is the least gas
+ * that succeeds against the block it ran on; a liquidation lands later, after other sends moved the
+ * same pools (several positions sold into one pool in one tick) or a vault accrued, and the bare
+ * estimate then runs out of gas at inclusion. Only gas used is paid, so the headroom costs nothing on
+ * success; the signing policy still caps the limit at `MAX_GAS_LIMIT`.
+ */
+export const LIQUIDATION_GAS_HEADROOM_BPS = 2500

@@ -27,6 +27,21 @@ import { createHttpTransport } from './transport'
 
 const TRANSACTION_ALREADY_KNOWN = /already known|transaction already imported/i
 
+/**
+ * The gas limit to sign: the node's estimate plus `bps` of it, capped at `cap` (the policy's
+ * `maxGasLimit`, so the headroom alone can never turn a sendable transaction into a denied one).
+ *
+ * `eth_estimateGas` returns the least gas that succeeds against the state it ran on. A transaction
+ * lands a block or more later, after other sends have moved the same pools or a vault has accrued,
+ * and a path that costs a few thousand gas more then runs out — a revert with no data that passes
+ * when replayed at the head with a call's gas cap.
+ */
+export const withGasHeadroom = (estimate: bigint, bps: number, cap?: bigint): bigint => {
+  if (bps <= 0) return estimate
+  const padded = estimate + (estimate * BigInt(bps)) / 10_000n
+  return cap !== undefined && padded > cap ? (estimate > cap ? estimate : cap) : padded
+}
+
 /** The signed-send primitives {@link createSigner} returns and `createPendingQueue` injects. */
 export type Signer = {
   account: Account
@@ -62,6 +77,8 @@ export function createSigner(options: {
   policy?: Policy | undefined
   /** Where a policy violation is logged before it throws. */
   logger?: Logger | undefined
+  /** See {@link withGasHeadroom}. Omitted or 0: the bare node estimate is signed, as before. */
+  gasHeadroomBps?: number | undefined
 }): Signer {
   return createAccountSigner({
     ...options,
@@ -81,6 +98,8 @@ export function createAccountSigner(options: {
   account: LocalAccount
   policy?: Policy | undefined
   logger?: Logger | undefined
+  /** See {@link withGasHeadroom}. Omitted or 0: the bare node estimate is signed, as before. */
+  gasHeadroomBps?: number | undefined
 }): Signer {
   const transport = createHttpTransport(options.rpcUrl, options.rpcUrlFallback)
   const { account } = options
@@ -145,6 +164,9 @@ export function createAccountSigner(options: {
     } catch (error) {
       if (req.nonce === undefined) nextNonce = Math.min(nextNonce ?? nonce, nonce)
       throw error
+    }
+    if (request.gas !== undefined && options.gasHeadroomBps) {
+      request.gas = withGasHeadroom(request.gas, options.gasHeadroomBps, options.policy?.maxGasLimit)
     }
     // Default-deny guard between prepare and broadcast: a violation means an upstream encoding bug,
     // so fail loudly and never send. Roll the cursor back (nothing was broadcast) so the claimed
