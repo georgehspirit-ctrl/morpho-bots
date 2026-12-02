@@ -74,6 +74,12 @@ const ROUTES_TTL_MS = 10 * 60_000
  * a reading never outlives the tick that took it — and `simulate()` re-checks the encoded floor anyway.
  */
 const QUOTE_TTL_MS = 1_500
+/**
+ * Quote eth_calls in flight at once, across every caller of one venue. A 4-leg basket ranks up to 16
+ * candidates a tick and each reads every live route; unbounded, that is one burst of ~50 calls at the
+ * paid RPC. Capped, the same reads queue instead.
+ */
+export const RHC_MAX_CONCURRENT_QUOTES = 6
 const MAX_UINT48 = (1n << 48n) - 1n
 const MAX_UINT128 = (1n << 128n) - 1n
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000' as const
@@ -419,18 +425,48 @@ export type RhcUniswapVenue = {
   bestRoute: (tokenIn: Address, tokenOut: Address, amountIn: bigint) => Promise<RhcBestRoute | null>
   /** Firm quote in the shared {@link Swap} shape, with break-even encoded as the on-chain floor. */
   quote: (params: QuoteParameters) => Promise<Swap>
+  /**
+   * How many eth_calls one uncached {@link RhcUniswapVenue.bestRoute} read of this pair costs: its
+   * live-route count. Served from the discovery cache, so a caller can budget reads before spending.
+   */
+  routeCount: (tokenIn: Address, tokenOut: Address) => Promise<number>
+  /** Calls issued so far: `quotes` are the per-route quoter eth_calls, `discovery` the multicalls. */
+  stats: () => { quotes: number; discovery: number }
+}
+
+/** A counting semaphore: at most `limit` of the wrapped calls run at once, the rest wait in order. */
+const createLimiter = (limit: number) => {
+  let active = 0
+  const waiting: (() => void)[] = []
+  return async <T>(task: () => Promise<T>): Promise<T> => {
+    if (active >= limit) await new Promise<void>(resolve => waiting.push(resolve))
+    active += 1
+    try {
+      return await task()
+    } finally {
+      active -= 1
+      waiting.shift()?.()
+    }
+  }
 }
 
 /**
  * Builds the on-chain RHC venue over a read client. Refuses any chain but 4663: every address above is
  * this chain's alone.
  */
-export function createRhcUniswapVenue(deps: { client: Client; chainId: number }): RhcUniswapVenue {
+export function createRhcUniswapVenue(deps: {
+  client: Client
+  chainId: number
+  /** Quote eth_calls in flight at once; default {@link RHC_MAX_CONCURRENT_QUOTES}. */
+  maxConcurrent?: number
+}): RhcUniswapVenue {
   if (deps.chainId !== RHC_UNISWAP.chainId) {
     throw new Error(`uniswap-rhc is pinned to chain ${RHC_UNISWAP.chainId}, not ${deps.chainId}`)
   }
   const cache = new Map<string, { at: number; value: Promise<RhcBestRoute | null> }>()
   const live = new Map<string, { at: number; value: Promise<RhcRoute[]> }>()
+  const limit = createLimiter(Math.max(1, deps.maxConcurrent ?? RHC_MAX_CONCURRENT_QUOTES))
+  const counts = { quotes: 0, discovery: 0 }
 
   // Which routes have in-range liquidity in EVERY pool they cross. Cheap views (getPool, liquidity),
   // so they batch safely through Multicall3; cached per pair because pools appear rarely.
@@ -443,6 +479,7 @@ export function createRhcUniswapVenue(deps: { client: Client; chainId: number })
     }
     const v3List = [...v3Pools.values()]
     const v4List = routes.filter((r): r is Extract<RhcRoute, { kind: 'v4' }> => r.kind === 'v4')
+    counts.discovery += 1
     const views = (await multicall(deps.client, {
       allowFailure: true,
       multicallAddress: RHC_UNISWAP.multicall3,
@@ -474,6 +511,7 @@ export function createRhcUniswapVenue(deps: { client: Client; chainId: number })
       if (v?.status === 'success' && typeof v.result === 'bigint' && v.result > 0n) v4Live.add(r.label)
     })
     const addresses = [...poolAddress.values()]
+    counts.discovery += 1
     const liquidity = (await multicall(deps.client, {
       allowFailure: true,
       multicallAddress: RHC_UNISWAP.multicall3,
@@ -521,10 +559,13 @@ export function createRhcUniswapVenue(deps: { client: Client; chainId: number })
       routes.map(async route => {
         const spec = quoteCall(route, amountIn)
         const { data, error } = await tryCatch(
-          call(deps.client, {
-            to: spec.address,
-            gas: QUOTE_GAS,
-            data: encodeFunctionData(spec as never)
+          limit(() => {
+            counts.quotes += 1
+            return call(deps.client, {
+              to: spec.address,
+              gas: QUOTE_GAS,
+              data: encodeFunctionData(spec as never)
+            })
           })
         )
         if (error || !data?.data || data.data === '0x') return null
@@ -561,6 +602,8 @@ export function createRhcUniswapVenue(deps: { client: Client; chainId: number })
 
   return {
     bestRoute,
+    routeCount: async (tokenIn, tokenOut) => (await liveRoutes(tokenIn, tokenOut)).length,
+    stats: () => ({ ...counts }),
     async quote(params) {
       const best = await bestRoute(params.tokenIn, params.tokenOut, params.amountIn)
       if (!best) throw new QuoteError('no_route', 'uniswap-rhc: no pool fills this size')

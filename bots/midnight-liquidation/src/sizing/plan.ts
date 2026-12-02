@@ -390,11 +390,15 @@ const normalModePlan = (input: PlanInput, slot: CollateralSlot, marginBps: numbe
 // underwater case. When the slot is worth more than the debt (the common case: a solvent borrower who
 // simply missed maturity), seize the largest amount whose contract-derived repaid stays within that
 // debt. `badDebt` is written off before the repay, so the cap is the post-writeoff debt.
-const postMaturityPlan = (
-  input: PlanInput,
-  slot: CollateralSlot,
-  marginBps: number
-): PlanOutcome => {
+//
+// No safety margin on this cap, unlike normal mode. The margin exists for one-block drift, and the
+// LIF only rises between sizing and inclusion, which LOWERS the repay a fixed seize derives — so the
+// drift it guards is an oracle uptick alone. Shaving 30 bps off the full debt instead left 0.3% of it
+// behind on every clearing pass (1.15 USDG of 880 on the fork), a remainder whose own surplus never
+// clears the dust floor, so the position could never be closed. The exact-debt seize clears it to
+// zero (`maxSeizeForCap` round-trips to the debt itself whenever one collateral wei is worth less than
+// one loan unit); an uptick in the inclusion block reverts that one transaction, which re-plans.
+const postMaturityPlan = (input: PlanInput, slot: CollateralSlot): PlanOutcome => {
   const lif = lifAt({
     now: input.blockTimestamp,
     maturity: input.maturity,
@@ -404,8 +408,21 @@ const postMaturityPlan = (
   const effectiveDebt = input.debt - input.badDebt
   const wholeSlotRepaid = impliedRepaidUnits(slot.amt, slot.price, lif)
   if (wholeSlotRepaid <= effectiveDebt) return sized(wholeSlotPlan(slot, lif, true))
-  return capBoundPlan({ slot, cap: effectiveDebt, lif, marginBps, postMaturityMode: true })
+  return capBoundPlan({ slot, cap: effectiveDebt, lif, marginBps: 0, postMaturityMode: true })
 }
+
+/**
+ * The same plan at a smaller seize: same slot, mode and LIF, with the contract-derived repay
+ * re-derived for `seizedAssets`. Any seize at or below a sized plan's stays inside every cap that plan
+ * respected (the RCF cap and the debt both bound the repay from above, and the repay is monotone in
+ * the seize), so this is the partial-liquidation primitive: shrink a leg the pools cannot absorb whole
+ * down to what their real depth supports.
+ */
+export const resizePlan = (chosen: LiquidationPlan, seizedAssets: bigint): LiquidationPlan => ({
+  ...chosen,
+  seizedAssets,
+  impliedRepaidUnits: impliedRepaidUnits(seizedAssets, chosen.oraclePrice, chosen.lif)
+})
 
 // Expected surplus of a seize-exact plan, in loan units: the seized slot's oracle value minus the
 // repay the contract will ceil-derive. Both terms are already on the plan, so this neither recomputes
@@ -650,7 +667,7 @@ const openModePlans = (
   const matured = input.blockTimestamp > input.maturity
   if (!matured) return [normalModePlan(input, slot, seizeCapMarginBps)]
 
-  const post = postMaturityPlan(input, slot, seizeCapMarginBps)
+  const post = postMaturityPlan(input, slot)
   if (input.healthy) return [post]
   return [normalModePlan(input, slot, seizeCapMarginBps), post]
 }

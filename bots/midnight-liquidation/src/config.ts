@@ -4,6 +4,7 @@ import type { Address, Chain, Hex } from 'viem'
 
 import { hasBumpHeadroom } from '@repo/bot-kit'
 import { Executor } from '@repo/contracts'
+import { RHC_MAX_CONCURRENT_QUOTES } from '@repo/swaps'
 import { tryCatch } from '@repo/utils'
 import { defineChain, getAddress, isAddress, isHex, parseEther, parseGwei } from 'viem'
 import { base, mainnet } from 'viem/chains'
@@ -20,6 +21,11 @@ const robinhood = defineChain({
 })
 
 import { InvalidConfigError } from './invalid-config.error'
+import {
+  EXACT_QUOTE_BUCKET_BITS,
+  EXACT_QUOTE_TTL_MS,
+  EXACT_READS_PER_TICK
+} from './runner/exact-reads'
 
 // Swap venues are no longer a per-collateral config file: markets come from the Midnight markets API
 // (the whitelist), and the enabled venues are inferred from which venue API keys are present in env.
@@ -363,6 +369,17 @@ export type QuotingConfig = {
   minSurplusUnits: bigint
   backoffBaseBlocks: bigint
   backoffMaxBlocks: bigint
+  /** The on-chain venue's exact depth readings (see `createExactReader`). */
+  exactReads: {
+    /** `EXACT_QUOTE_TTL_MS` — reuse of one (leg, size bucket) reading. */
+    ttlMs: number
+    /** `EXACT_QUOTE_BUCKET_BITS` — significant bits a size keeps in its bucket; `0` = exact sizes. */
+    bucketBits: number
+    /** `EXACT_READS_PER_TICK` — eth_calls one tick may spend on readings; `0` = unbounded. */
+    budgetPerTick: number
+    /** `EXACT_READ_CONCURRENCY` — quote eth_calls in flight at once. */
+    maxConcurrent: number
+  }
 }
 
 /**
@@ -753,8 +770,14 @@ export function loadConfig(
   // so it is the one venue whose output is the pools' real depth — and it needs no key or API. First
   // in the default order because it costs no rate budget. Its addresses exist on 4663 alone, so
   // enabling it anywhere else is a configuration error rather than a venue that silently never fills.
-  if (boolEnv(env, 'ENABLE_UNISWAP_RHC', false)) {
-    if (chainId !== 4663) {
+  // On 4663 it is ON by default and the ONLY default venue: it is the one venue proven end to end
+  // through the Executor's callback on this chain (fork suite, lb-fork-liq). The HTTP aggregators
+  // there are not — LiFi's routes have never run inside `onLiquidate`, Rialto has never authenticated —
+  // so each needs its own explicit opt-in on 4663 (`ENABLE_LIFI_ON_RHC`, `ENABLE_RIALTO`); a key or
+  // `ENABLE_LIFI` alone no longer arms them there.
+  const onRhc = chainId === 4663
+  if (boolEnv(env, 'ENABLE_UNISWAP_RHC', onRhc)) {
+    if (!onRhc) {
       throw new InvalidConfigError(
         `ENABLE_UNISWAP_RHC is for Robinhood Chain (4663) only; CHAIN_ID is ${chainId}`
       )
@@ -765,17 +788,23 @@ export function loadConfig(
   // selector ranks by actual output. 0x and 1inch follow. LiFi works keyless, so it is enabled by
   // either a present LIFI_API_KEY (which also raises rate limits) or an explicit ENABLE_LIFI opt-in;
   // 0x/1inch have no keyless mode and are gated purely on their key.
-  const enableLifi = boolEnv(env, 'ENABLE_LIFI', false) || Boolean(env[LIFI_API_KEY_ENV]?.trim())
+  const enableLifi = onRhc
+    ? boolEnv(env, 'ENABLE_LIFI_ON_RHC', false)
+    : boolEnv(env, 'ENABLE_LIFI', false) || Boolean(env[LIFI_API_KEY_ENV]?.trim())
   if (enableLifi) enabledVenues.push('lifi')
-  if (env[ZEROX_API_KEY_ENV]?.trim()) enabledVenues.push('0x')
-  if (env[ONEINCH_API_KEY_ENV]?.trim()) enabledVenues.push('1inch')
-  // Rialto is keyed like 0x/1inch: presence of the key enables it. It is chain-scoped in practice —
-  // the propAMM only quotes Robinhood Chain — but the gate stays key-presence like every other venue
-  // rather than a chainId check, so a deployment without the key simply never selects it.
-  if (env[RIALTO_API_KEY_ENV]?.trim()) enabledVenues.push('rialto')
+  if (!onRhc && env[ZEROX_API_KEY_ENV]?.trim()) enabledVenues.push('0x')
+  if (!onRhc && env[ONEINCH_API_KEY_ENV]?.trim()) enabledVenues.push('1inch')
+  // Rialto (the propAMM only quotes Robinhood Chain) needs BOTH an explicit `ENABLE_RIALTO=true` and
+  // its key: off by default everywhere, and the key is handed to the client only then (index.ts).
+  if (boolEnv(env, 'ENABLE_RIALTO', false)) {
+    if (!env[RIALTO_API_KEY_ENV]?.trim()) {
+      throw new InvalidConfigError(`ENABLE_RIALTO=true needs ${RIALTO_API_KEY_ENV}`)
+    }
+    enabledVenues.push('rialto')
+  }
   if (enabledVenues.length === 0 && !allowBadDebtOnly) {
     throw new InvalidConfigError(
-      `No venues enabled (set ENABLE_UNISWAP_RHC=true on 4663, ENABLE_LIFI=true or ${LIFI_API_KEY_ENV} / ${ZEROX_API_KEY_ENV} / ${ONEINCH_API_KEY_ENV} / ${RIALTO_API_KEY_ENV}). Set at least one, or set ALLOW_BAD_DEBT_ONLY=true to run in bad-debt-only mode.`
+      `No venues enabled (on 4663 leave ENABLE_UNISWAP_RHC on; elsewhere set ENABLE_LIFI=true or ${LIFI_API_KEY_ENV} / ${ZEROX_API_KEY_ENV} / ${ONEINCH_API_KEY_ENV}; Rialto needs ENABLE_RIALTO=true and ${RIALTO_API_KEY_ENV}). Set at least one, or set ALLOW_BAD_DEBT_ONLY=true to run in bad-debt-only mode.`
     )
   }
   const zeroxBaseUrl = env.ZEROX_BASE_URL?.trim() || undefined
@@ -844,7 +873,19 @@ export function loadConfig(
       max: 10_000
     }),
     backoffBaseBlocks: bigintEnv(env, 'BACKOFF_BASE_BLOCKS', defaults.backoffBaseBlocks),
-    backoffMaxBlocks: bigintEnv(env, 'BACKOFF_MAX_BLOCKS', defaults.backoffMaxBlocks)
+    backoffMaxBlocks: bigintEnv(env, 'BACKOFF_MAX_BLOCKS', defaults.backoffMaxBlocks),
+    exactReads: {
+      ttlMs: intEnv(env, 'EXACT_QUOTE_TTL_MS', EXACT_QUOTE_TTL_MS, { min: 0, max: 600_000 }),
+      bucketBits: intEnv(env, 'EXACT_QUOTE_BUCKET_BITS', EXACT_QUOTE_BUCKET_BITS, {
+        min: 0,
+        max: 64
+      }),
+      budgetPerTick: intEnv(env, 'EXACT_READS_PER_TICK', EXACT_READS_PER_TICK, { min: 0 }),
+      maxConcurrent: intEnv(env, 'EXACT_READ_CONCURRENCY', RHC_MAX_CONCURRENT_QUOTES, {
+        min: 1,
+        max: 64
+      })
+    }
   }
 
   // Borrower-candidate discovery endpoint. Default to the public markets API; fail loud at startup on

@@ -14,7 +14,9 @@ import type { RevertStreak, RevertStreakStore } from '../../src/runner/revert-st
 import type { LiquidationPlan } from '../../src/sizing/plan'
 import type { LensCollateral, LensInput, LensOut } from '../../src/state/lens.sol'
 
-import { runTick } from '../../src/runner/tick'
+import type { RcfStrikes } from '../../src/runner/tick'
+
+import { createRcfStrikes, RCF_SELECTOR, runTick } from '../../src/runner/tick'
 
 function spyLogger() {
   const events: { level: string; event: string; fields?: Record<string, unknown> }[] = []
@@ -238,6 +240,14 @@ function runWith(opts: {
   exactOut?: (pair: VenuePair, amountIn: bigint) => Promise<bigint | null>
   /** Absolute surplus floor passed to sizing (BOTS-81). */
   minSurplusUnits?: bigint
+  /** The route-quality bound the exact reading is gated on. */
+  maxRouteImpactBps?: number
+  /** RCF strike store, to observe the re-plan margin. */
+  rcfStrikes?: RcfStrikes
+  /** Ramp bound on a post-maturity backoff. */
+  rampBackoffMaxBlocks?: bigint
+  /** Base margin passed to sizing (default 0). */
+  seizeCapMarginBps?: number
 }) {
   const { logger, events } = opts.spy ?? spyLogger()
   const order: Address[] = []
@@ -306,10 +316,13 @@ function runWith(opts: {
       ]
     },
     venues: opts.venues ?? (['0x'] as const),
-    ...(opts.exactOut ? { exactOut: opts.exactOut } : {})
+    ...(opts.exactOut ? { exactOut: opts.exactOut } : {}),
+    ...(opts.maxRouteImpactBps !== undefined ? { maxRouteImpactBps: opts.maxRouteImpactBps } : {})
   }
   const result = runTick({
     planCap: opts.planCap,
+    rcfStrikes: opts.rcfStrikes,
+    rampBackoffMaxBlocks: opts.rampBackoffMaxBlocks,
     minSurplusUnits: opts.minSurplusUnits ?? 0n,
     discover: async () => {
       if (opts.discoverError) throw opts.discoverError
@@ -317,7 +330,7 @@ function runWith(opts: {
     },
     chainHead,
     caller: CALLER,
-    seizeCapMarginBps: 0,
+    seizeCapMarginBps: opts.seizeCapMarginBps ?? 0,
     headroomFloorBps: opts.headroomFloorBps ?? 0,
     minSurplusBps: opts.minSurplusBps ?? 0,
     readLens: opts.outsByBorrower
@@ -1925,5 +1938,92 @@ describe('runTick', () => {
         [0, false]
       ])
     })
+  })
+})
+
+describe('runTick — depth, RCF and ramp', () => {
+  const builtSeizes = (events: { event: string; fields?: Record<string, unknown> }[]) =>
+    events.filter(e => e.event === 'plan.built').map(e => e.fields?.seizedAssets as bigint)
+
+  it('liquidates a leg its pools cannot absorb whole in part, at the most the gate allows', async () => {
+    // The default reading seizes 1100 of a 5000 slot at price 1. This pool loses a/20000 of every
+    // unit at size a, so the whole seize lands 5.5% under the oracle — past the 5% bound — and the
+    // largest size inside it is ~1000 (a few units over, where the fixture's integer loss floors).
+    const exactOut = async (_pair: VenuePair, amountIn: bigint) =>
+      amountIn - (amountIn * amountIn) / 20_000n
+    const { counters, events, submitCalls } = await runWith({ exactOut, maxRouteImpactBps: 500 })
+    const resized = events.find(e => e.event === 'plan.resized')?.fields
+    expect(resized).toMatchObject({ seizedAssets: 1100n })
+    const seize = resized?.resizedAssets as bigint
+    expect(seize).toBeLessThanOrEqual(1010n)
+    expect(seize).toBeGreaterThan(930n)
+    expect(builtSeizes(events)).toEqual([seize])
+    expect(submitCalls()).toBe(1)
+    expect(counters.submitted).toBe(1)
+  })
+
+  it('skips the firm quote, with no backoff, when real depth cannot pay the repay at any size', async () => {
+    const exactOut = async (_pair: VenuePair, amountIn: bigint) => amountIn / 10n
+    const { counters, events, quoteCalls, backoff } = await runWith({
+      exactOut,
+      maxRouteImpactBps: 500
+    })
+    expect(events.some(e => e.event === 'plan.resized')).toBe(false)
+    expect(events.find(e => e.event === 'quote.skipped_on_depth')).toBeDefined()
+    expect(quoteCalls()).toBe(0)
+    expect(counters).toMatchObject({ quoteUnprofitable: 1, submitted: 0 })
+    expect(backoff.shouldSkip(LABEL, 101n)).toBe(false)
+    expectCounterIdentities(counters)
+  })
+
+  it('re-plans an RCF revert on the next tick at a wider margin, with no backoff', async () => {
+    const rcfStrikes = createRcfStrikes()
+    const { counters, events, backoff, submitCalls } = await runWith({
+      simulateResult: { status: 'revert', reason: 'rcf', revertData: RCF_SELECTOR },
+      rcfStrikes
+    })
+    expect(events.find(e => e.event === 'simulate.rcf_replan')).toBeDefined()
+    expect(events.some(e => e.event === 'simulate.revert')).toBe(false)
+    expect(submitCalls()).toBe(0)
+    expect(counters.reverted).toBe(1)
+    expect(backoff.shouldSkip(LABEL, 101n)).toBe(false)
+    expect(rcfStrikes.marginBps(LABEL, 30)).toBe(120)
+    // The next tick sizes the cap-bound seize at that margin: smaller than at the base margin.
+    const base = await runWith({ seizeCapMarginBps: 30, simulateResult: { status: 'ok' } })
+    const widened = await runWith({
+      seizeCapMarginBps: 30,
+      rcfStrikes,
+      simulateResult: { status: 'ok' }
+    })
+    const [baseSeize] = builtSeizes(base.events)
+    const [widenedSeize] = builtSeizes(widened.events)
+    expect(widenedSeize).toBeLessThan(baseSeize as bigint)
+    // A broadcast clears the strike.
+    expect(rcfStrikes.marginBps(LABEL, 30)).toBe(30)
+  })
+
+  it('still backs off a revert that is not the RCF', async () => {
+    const { backoff } = await runWith({
+      simulateResult: { status: 'revert', reason: 'other', revertData: '0xdeadbeef' },
+      rcfStrikes: createRcfStrikes()
+    })
+    expect(backoff.shouldSkip(LABEL, 101n)).toBe(true)
+  })
+
+  it('bounds a post-maturity backoff by the ramp while the LIF is still rising', async () => {
+    // Matured 600 s ago and healthy: post-maturity mode only, LIF well under maxLif. The seeded
+    // failure makes this the second attempt, whose exponential window (4 blocks) exceeds the bound.
+    const out = lensOut({ blockTimestamp: 2600n, healthy: true })
+    const revert: SimulateResult = { status: 'revert', reason: 'slippage', revertData: '0x12345678' }
+    const bounded = await runWith({
+      out,
+      simulateResult: revert,
+      seedBackoffAt: 0n,
+      rampBackoffMaxBlocks: 3n
+    })
+    expect(bounded.backoff.shouldSkip(LABEL, 102n)).toBe(true)
+    expect(bounded.backoff.shouldSkip(LABEL, 103n)).toBe(false)
+    const unbounded = await runWith({ out, simulateResult: revert, seedBackoffAt: 0n })
+    expect(unbounded.backoff.shouldSkip(LABEL, 103n)).toBe(true)
   })
 })

@@ -1,4 +1,4 @@
-import type { SwapPlan, Venue, VenuePair } from '@repo/swaps'
+import type { SwapPlan, Venue } from '@repo/swaps'
 import type { Address, Hex } from 'viem'
 
 import {
@@ -53,8 +53,9 @@ import { createTokenPriceSource } from './discovery/token-prices'
 import { encodeLiquidationExec } from './execution/encode-call'
 import { composeQuoting } from './quotes'
 import { revertReason } from './revert.utils'
+import { createExactReader } from './runner/exact-reads'
 import { createRevertStreakStore } from './runner/revert-streak'
-import { runTick } from './runner/tick'
+import { createRcfStrikes, isRcfRevert, runTick } from './runner/tick'
 import { readMidnightLiquidationLens } from './state/lens.sol'
 
 async function main() {
@@ -112,11 +113,13 @@ async function main() {
   if (process.env.ZEROX_API_KEY) apiKeys['0x'] = process.env.ZEROX_API_KEY
   if (process.env.ONEINCH_API_KEY) apiKeys['1inch'] = process.env.ONEINCH_API_KEY
   if (process.env.LIFI_API_KEY) apiKeys.lifi = process.env.LIFI_API_KEY
-  // `RIALTO_API_KEY` ENABLED the venue in config.ts but was never handed to the HTTP client, so every
-  // Rialto request went out as `Authorization: Bearer ` and was refused: an enabled venue that could
-  // never quote.
-  if (process.env.RIALTO_API_KEY) apiKeys.rialto = process.env.RIALTO_API_KEY
   const venues = config.venues.enabled
+  // `RIALTO_API_KEY` once ENABLED the venue in config.ts but was never handed to the HTTP client, so
+  // every Rialto request went out as `Authorization: Bearer ` and was refused. Handed over now, but
+  // only when `ENABLE_RIALTO` put the venue on the list: an unproven venue holds no key it cannot use.
+  if (venues.includes('rialto') && process.env.RIALTO_API_KEY) {
+    apiKeys.rialto = process.env.RIALTO_API_KEY
+  }
   if (venues.length === 0) {
     logger.warn('quoting.no_routes', {
       chainId: config.chainId,
@@ -206,9 +209,20 @@ async function main() {
   const rhcUniswap = venues.includes('uniswap-rhc')
     ? createRhcUniswapVenue({
         client: createPublicClient({ chain: config.chain, transport: http(config.rpcUrl) }),
-        chainId: config.chainId
+        chainId: config.chainId,
+        maxConcurrent: config.quoting.exactReads.maxConcurrent
       })
     : null
+  // Ranking reads go through a cache per (leg, size bucket) and a per-tick budget, so an unhealthy
+  // basket costs its live-route count once per TTL rather than on every tick.
+  const exactReader = rhcUniswap
+    ? createExactReader(rhcUniswap, {
+        ttlMs: config.quoting.exactReads.ttlMs,
+        bucketBits: config.quoting.exactReads.bucketBits,
+        budgetPerTick: config.quoting.exactReads.budgetPerTick
+      })
+    : null
+  const rcfStrikes = createRcfStrikes()
   const venueSelector = createVenueSelector({
     venues: venues.filter(venue => venue !== 'uniswap-rhc'),
     chainId: config.chainId,
@@ -470,11 +484,9 @@ async function main() {
         }),
       submit: async ({ market, borrower, plan, swapPlan, label }) => {
         const fees = initialFees(await signer.getBaseFee(), config.maxFeeWei, config.priorityFeeWei)
-        return queue.submit({
-          request: {
-            to: config.executooorAddress,
-            data: encodeExec(market, borrower, plan, swapPlan)
-          },
+        const data = encodeExec(market, borrower, plan, swapPlan)
+        const outcome = await queue.submitTracked({
+          request: { to: config.executooorAddress, data },
           label,
           // One position submits several `(slot, mode)` alternatives under one label, so without this
           // their `tx.submit_failed` rows are indistinguishable — the same discriminator every other
@@ -486,7 +498,34 @@ async function main() {
           maxFeePerGas: fees.maxFeePerGas,
           maxPriorityFeePerGas: fees.maxPriorityFeePerGas
         })
+        if (!outcome.sent) return outcome
+        // A receipt says only that it reverted. Replay the same exec at the head to name the reason:
+        // a transaction that landed after someone else's (a repay, another liquidation) and so went
+        // over the RCF cap is a sizing verdict, and the next plan is sized at a wider margin.
+        void outcome.settlement
+          .then(async settlement => {
+            if (settlement.kind !== 'confirmed-revert') return
+            const replay = await tryCatch(
+              simulateLiquidationExec(client, { executooor: config.executooorAddress, eoa, data })
+            )
+            const reverted = replay.data?.status === 'revert' ? replay.data : null
+            const rcf = reverted !== null && isRcfRevert(reverted.revertData)
+            if (rcf) rcfStrikes.strike(label)
+            logger.warn('tx.revert_decoded', {
+              id: label,
+              txHash: settlement.txHash,
+              reason: reverted
+                ? (reverted.reason ?? null)
+                : (replay.error?.message ?? 'passes at the head'),
+              revertData: reverted?.revertData ?? null,
+              rcf
+            })
+          })
+          .catch(() => {})
+        return { sent: true }
       },
+      rcfStrikes,
+      rampBackoffMaxBlocks: config.quoting.backoffBaseBlocks,
       backoff,
       cooldown,
       revertStreaks,
@@ -500,12 +539,10 @@ async function main() {
         warmRoute: venueSelector.refresh,
         routeCost: venueSelector.select,
         venues,
-        ...(rhcUniswap
+        ...(exactReader
           ? {
               maxRouteImpactBps: config.quoting.maxRouteImpactBps,
-              exactOut: async (pair: VenuePair, amountIn: bigint) =>
-                (await rhcUniswap.bestRoute(pair.collateral, pair.loan, amountIn))?.amountOut ??
-                null
+              exactTick: () => exactReader.beginTick()
             }
           : {})
       },

@@ -4,12 +4,13 @@ import type { Address } from 'viem'
 
 import { curveIsTrusted, venuePairKey } from '@repo/swaps'
 import { assertNever, lensKey, tryCatch } from '@repo/utils'
-import { formatUnits } from 'viem'
+import { formatUnits, toFunctionSelector } from 'viem'
 
 import type { BorrowerCandidate } from '../discovery/borrowers'
 import type { Market } from '../execution/encode-call'
 import type { LiquidationPlan, PlanSkipReason } from '../sizing/plan'
 import type { LensInput, LensOut } from '../state/lens.sol'
+import type { TickExactReads } from './exact-reads'
 import type { RevertStreakStore } from './revert-streak'
 
 import { MAX_PRESELECTED_CANDIDATES_PER_POSITION } from '../constants'
@@ -20,7 +21,8 @@ import {
   isBadDebtRealization,
   planCandidateCap,
   planCandidates,
-  planSurplus
+  planSurplus,
+  resizePlan
 } from '../sizing/plan'
 import { isLiquidatable, planInputFromLens } from './eligibility'
 import { assessProfitability } from './profitability'
@@ -234,6 +236,8 @@ const sizeCandidates = (deps: {
   lensOut: Map<string, LensOut>
   inflight: ReadonlySet<string>
   seizeCapMarginBps: number
+  /** Per-position override of the cap margin — wider after an RCF revert, see {@link RcfStrikes}. */
+  marginFor?: (label: string) => number | undefined
   minSurplusUnits: bigint
   headroomFloorBps: number
   usdValueOf: (loanToken: Address, loanUnits: bigint) => bigint | null
@@ -267,7 +271,7 @@ const sizeCandidates = (deps: {
 
     const input = planInputFromLens(out)
     const { plans, skips } = planCandidates(input, {
-      seizeCapMarginBps,
+      seizeCapMarginBps: deps.marginFor?.(label) ?? seizeCapMarginBps,
       headroomFloorBps,
       minSurplusUnits
     })
@@ -330,9 +334,17 @@ type RouteState =
       route: PreparedRoute
       /**
        * The real output of the on-chain venue at EXACTLY this seize size, read this tick — `null` when
-       * no pool fills it at all. Absent when no on-chain venue is enabled, or its read failed.
+       * no pool fills it at all. Absent when no on-chain venue is enabled, its read failed, or the
+       * tick's read budget was spent before this candidate.
        */
       exactOut?: bigint | null
+      /**
+       * The partial plan to run instead, when the whole seize fails a gate on real depth (more than
+       * the pools absorb within `maxRouteImpactBps`, or no surplus left at that size) and a smaller
+       * seize of the same slot passes every one — see {@link downsize}. `route.amountIn` and `exactOut`
+       * then describe this plan, not the candidate's.
+       */
+      resized?: LiquidationPlan
     }
   | { kind: 'unknown' }
 
@@ -381,7 +393,13 @@ type TickRouting = {
    * between ladder rungs a decade apart. An on-chain quote needs no rate budget, so phase A.5 can
    * simply read every candidate's real depth at its real size and rank on that in the same tick.
    */
-  exactOut?: (pair: VenuePair, amountIn: bigint) => Promise<bigint | null>
+  exactOut?: (pair: VenuePair, amountIn: bigint) => Promise<bigint | null | undefined>
+  /**
+   * Opens one tick's budgeted, cached view of the same readings — what production wires, so a tick
+   * spends at most its read budget and a reading is reused across ticks for its TTL (see
+   * {@link createExactReader}). Takes precedence over `exactOut`, which stays as the plain seam tests use.
+   */
+  exactTick?: () => TickExactReads
   /**
    * The quoting layer's route-quality bound (`MAX_ROUTE_IMPACT_BPS`). An exact reading further below
    * the oracle than this is a route the walk will refuse as `bad_route`, so it is costed as zero output
@@ -389,6 +407,83 @@ type TickRouting = {
    * take a position's fall-through attempts and starve the leg that would actually fill.
    */
   maxRouteImpactBps?: number
+}
+
+/**
+ * What a seize must clear on an exact reading of real depth before it is worth a firm quote: the
+ * route-quality bound the quoting walk enforces (`bad_route`), the break-even repay plus
+ * `minSurplusBps` that {@link assessProfitability} enforces, and the planner's dust floor on the
+ * plan's own surplus. The same bars a whole-leg plan faces, so a resized plan is never one the rest of
+ * the pipeline would refuse.
+ */
+type DepthGates = {
+  impactBps: number | undefined
+  minSurplusBps: number
+  minSurplusUnits: bigint
+}
+
+/** The swap output a plan needs to pass {@link assessProfitability}: break-even plus `minSurplusBps`. */
+const requiredOut = (plan: LiquidationPlan, minSurplusBps: number): bigint => {
+  const repay = plan.impliedRepaidUnits
+  return repay + (repay * BigInt(minSurplusBps) + 9_999n) / 10_000n
+}
+
+const passesGates = (plan: LiquidationPlan, out: bigint | null, gates: DepthGates): boolean => {
+  if (out === null) return false
+  const reference = expectedLoanOut(plan)
+  if (gates.impactBps !== undefined && out * 10_000n < reference * BigInt(10_000 - gates.impactBps)) {
+    return false
+  }
+  return out >= requiredOut(plan, gates.minSurplusBps) && planSurplus(plan) >= gates.minSurplusUnits
+}
+
+/**
+ * The probe size, as a fraction of a failing whole seize, that decides whether the leg has a partial
+ * at all. One reading: when even a sixteenth fails, so does every size in between (see below), and an
+ * unfundable leg — every leg early in the LIF ramp — costs one extra read per cache TTL, not a search.
+ */
+const PARTIAL_PROBE_DIVISOR = 16n
+/** Bisection steps between the probe and the failing whole: within ~3% of the whole seize. */
+const PARTIAL_BISECTIONS = 5
+
+/**
+ * Partial liquidation: the largest seize of the same slot, at or under the plan's, that passes every
+ * {@link DepthGates} bar on real depth — or `null` when the probe at a sixteenth of it fails too.
+ * Bisects from that probe back up towards the whole. Each step is one bucketed, cached reading, so a
+ * leg that stays too big for its pools costs a few reads per cache TTL rather than per tick; a reading
+ * the budget refuses ends the search with what it has.
+ *
+ * The bars are monotone in size where it matters: impact only worsens as the seize grows, and so does
+ * the margin over break-even, while the dust floor only binds at the bottom. So passing sizes form one
+ * interval and the search lands near its top — the most a pool absorbs within the bot's own gate.
+ */
+const downsize = async (
+  plan: LiquidationPlan,
+  pair: VenuePair,
+  read: TickExactReads['read'],
+  gates: DepthGates
+): Promise<{ plan: LiquidationPlan; out: bigint } | null> => {
+  const probe = plan.seizedAssets / PARTIAL_PROBE_DIVISOR
+  if (probe === 0n) return null
+  const probed = resizePlan(plan, probe)
+  const probeOut = await read(pair, probe)
+  if (probeOut === undefined || probeOut === null || !passesGates(probed, probeOut, gates)) {
+    return null
+  }
+  let found: { plan: LiquidationPlan; out: bigint } = { plan: probed, out: probeOut }
+  let low = probe
+  let high = plan.seizedAssets
+  for (let step = 0; step < PARTIAL_BISECTIONS && high - low > 1n; step++) {
+    const mid = (low + high) / 2n
+    const candidate = resizePlan(plan, mid)
+    const out = await read(pair, mid)
+    if (out === undefined) break
+    if (out !== null && passesGates(candidate, out, gates)) {
+      found = { plan: candidate, out }
+      low = mid
+    } else high = mid
+  }
+  return found
 }
 
 /**
@@ -427,6 +522,10 @@ const prepareRoutes = async (deps: {
    * venue traffic.
    */
   suppressed: (candidate: SizedCandidate) => boolean
+  /** This tick's exact on-chain readings, when an on-chain venue is enabled. */
+  exact: TickExactReads | undefined
+  /** The bars a seize must clear on real depth, whole or resized. */
+  gates: DepthGates
   logger: Logger
 }): Promise<Map<SizedCandidate, RouteState>> => {
   const { sized, routing, suppressed, logger } = deps
@@ -485,31 +584,67 @@ const prepareRoutes = async (deps: {
 
   // Real on-chain depth at each candidate's own size, awaited: it is an eth_call, not a rate-limited
   // API, and it is what lets THIS tick rank a basket's legs by what each would actually net. Read
-  // concurrently; a failed read leaves that candidate on the curve path exactly as before.
-  const exactOut = routing.exactOut
-  if (exactOut) {
+  // concurrently (the venue caps calls in flight); a failed read leaves that candidate on the curve
+  // path exactly as before, and so does one the tick's read budget no longer covers (`undefined`).
+  const read = deps.exact?.read
+  if (read) {
     const withRoute = resolvable.filter(candidate => states.get(candidate)?.kind === 'route')
     const reads = await Promise.all(
       withRoute.map(candidate => {
         const state = states.get(candidate) as Extract<RouteState, { kind: 'route' }>
-        return tryCatch(exactOut(state.route.pair, state.route.amountIn))
+        return tryCatch(
+          (async () => {
+            const full = await read(state.route.pair, state.route.amountIn)
+            // Only a plain sale can be resized: a previewed (unwrapped) leg's route amount is not its seize.
+            if (
+              full === undefined ||
+              passesGates(candidate.plan, full, deps.gates) ||
+              state.route.amountIn !== candidate.plan.seizedAssets
+            ) {
+              return { full, partial: null }
+            }
+            return { full, partial: await downsize(candidate.plan, state.route.pair, read, deps.gates) }
+          })()
+        )
       })
     )
     for (const [index, candidate] of withRoute.entries()) {
       const state = states.get(candidate) as Extract<RouteState, { kind: 'route' }>
-      const read = reads[index]
-      if (!read || read.error) {
+      const result = reads[index]
+      const ids = {
+        id: candidate.label,
+        marketId: candidate.pair.id,
+        borrower: candidate.pair.borrower,
+        collateralIndex: candidate.plan.collateralIndex,
+        postMaturityMode: candidate.plan.postMaturityMode
+      }
+      if (!result || result.error) {
         logger.warn('route.exact_failed', {
-          id: candidate.label,
-          marketId: candidate.pair.id,
-          borrower: candidate.pair.borrower,
-          collateralIndex: candidate.plan.collateralIndex,
-          postMaturityMode: candidate.plan.postMaturityMode,
-          detail: read?.error?.message ?? 'no result'
+          ...ids,
+          detail: result?.error?.message ?? 'no result'
         })
         continue
       }
-      states.set(candidate, { ...state, exactOut: read.data })
+      const { full, partial } = result.data
+      if (full === undefined) continue
+      if (partial) {
+        states.set(candidate, {
+          ...state,
+          route: { ...state.route, amountIn: partial.plan.seizedAssets },
+          exactOut: partial.out,
+          resized: partial.plan
+        })
+        logger.info('plan.resized', {
+          ...ids,
+          seizedAssets: candidate.plan.seizedAssets,
+          resizedAssets: partial.plan.seizedAssets,
+          fullOut: full,
+          resizedOut: partial.out,
+          resizedRepay: partial.plan.impliedRepaidUnits
+        })
+        continue
+      }
+      states.set(candidate, { ...state, exactOut: full })
     }
   }
 
@@ -539,6 +674,11 @@ type CostedCandidate = SizedCandidate & {
   routeCostBps: number | null
   /** The loan-token output the cost was taken from, `null` when uncosted. Forensics only. */
   routeOut: bigint | null
+  /**
+   * Whether `routeOut` rests on an exact on-chain reading of this size. Only then is it a floor on what
+   * the firm quote will see, so only then may phase B skip a quote whose answer it already knows.
+   */
+  exactEstimate: boolean
 }
 
 /**
@@ -564,14 +704,31 @@ const costRoutes = (deps: {
   routing: TickRouting
   usdValueOf: (loanToken: Address, loanUnits: bigint) => bigint | null
 }): CostedCandidate[] =>
-  deps.sized.map(candidate => {
-    const uncosted = { ...candidate, routeCostUsd: null, routeCostBps: null, routeOut: null }
-    const state = deps.states.get(candidate) ?? { kind: 'unknown' as const }
+  deps.sized.map(original => {
+    const uncosted = {
+      ...original,
+      routeCostUsd: null,
+      routeCostBps: null,
+      routeOut: null,
+      exactEstimate: false
+    }
+    const state = deps.states.get(original) ?? { kind: 'unknown' as const }
     if (state.kind === 'no_route') {
-      return { ...candidate, routeCostUsd: 0n, routeCostBps: 0, routeOut: null }
+      return { ...original, routeCostUsd: 0n, routeCostBps: 0, routeOut: null, exactEstimate: false }
     }
     if (state.kind === 'unknown') return uncosted
 
+    // A resized leg is costed, ranked and run as its partial plan from here on.
+    const resized = state.resized
+    const resizedSurplus = resized ? planSurplus(resized) : 0n
+    const candidate: SizedCandidate = resized
+      ? {
+          ...original,
+          plan: resized,
+          surplus: resizedSurplus,
+          surplusUsd: deps.usdValueOf(original.out.market.loanToken, resizedSurplus)
+        }
+      : original
     const reference = expectedLoanOut(candidate.plan)
     const estimates = deps.routing.routeCost(state.route.pair, state.route.amountIn, reference)
     const trusted = curveIsTrusted(estimates, deps.routing.venues)
@@ -591,7 +748,7 @@ const costRoutes = (deps: {
     } else {
       out = curveOut
     }
-    if (out === null) return uncosted
+    if (out === null) return { ...uncosted, ...candidate }
     const shortfall = reference > out ? reference - out : 0n
     const fromCurve = best !== undefined && best.costBps !== null && out === curveOut
     return {
@@ -602,7 +759,8 @@ const costRoutes = (deps: {
         : reference > 0n
           ? Number((shortfall * 10_000n) / reference)
           : 0,
-      routeOut: out
+      routeOut: out,
+      exactEstimate: state.exactOut !== undefined
     }
   })
 
@@ -743,9 +901,28 @@ export async function runTick(deps: {
    * injectable so the truncation mechanics stay testable below the protocol's 16-leg ceiling.
    */
   planCap?: (activeLegs: number) => number
+  /**
+   * Positions whose last attempt hit `RecoveryCloseFactorConditionsViolated`. Such a revert is a sizing
+   * verdict, not a reason to wait: the position is re-planned on the next tick, on fresh state and at
+   * a wider cap margin, with no backoff. Optional so tests and other wirings can leave it out.
+   */
+  rcfStrikes?: RcfStrikes
+  /**
+   * Upper bound on a post-maturity backoff while the position's LIF is still ramping, in blocks. A sim
+   * revert there says little about the next block, and an exponential window (up to two minutes on
+   * 4663) would step over the moment the rising incentive makes it fundable. Defaults to no bound.
+   */
+  rampBackoffMaxBlocks?: bigint
   logger: Logger
 }): Promise<TickCounters> {
   const planCap = deps.planCap ?? planCandidateCap
+  const rcfStrikes = deps.rcfStrikes
+  // One budgeted view of the exact readings for this tick; the plain seam when only that is wired.
+  const exact: TickExactReads | undefined = deps.routing.exactTick
+    ? deps.routing.exactTick()
+    : deps.routing.exactOut
+      ? { read: deps.routing.exactOut, spent: () => 0 }
+      : undefined
   const {
     discover,
     chainHead,
@@ -814,6 +991,7 @@ export async function runTick(deps: {
     lensOut,
     inflight: inflightLabels(),
     seizeCapMarginBps,
+    marginFor: label => rcfStrikes?.marginBps(label, seizeCapMarginBps),
     minSurplusUnits,
     headroomFloorBps,
     usdValueOf,
@@ -872,6 +1050,8 @@ export async function runTick(deps: {
     routing,
     suppressed: candidate =>
       isCooled(candidate.label) || isBackedOff(candidate.label, candidate.plan),
+    exact,
+    gates: { impactBps: routing.maxRouteImpactBps, minSurplusBps, minSurplusUnits },
     logger
   })
 
@@ -920,6 +1100,8 @@ export async function runTick(deps: {
   // the very position the economic arms below refuse to suppress. `backoffForced` still wins: a broken
   // send is a fact about the position, not about one candidate's economics.
   const retryWorthy = new Set<string>()
+  // Positions attempted this tick in post-maturity mode below their slot's maxLif: still on the ramp.
+  const ramping = new Set<string>()
   const pendingCooldown = new Set<string>()
   let complete = false
   // Firm venue calls this tick, `null` while no quote reported any: an absent `firmCalls` is unknown,
@@ -1007,6 +1189,33 @@ export async function runTick(deps: {
       }
       // Past every suppression gate, so this candidate is about to spend venue and/or simulation work:
       // the one place the fall-through bound is consumed.
+      // The exact reading already answered this candidate: the pools pay less than its repay needs, or
+      // nothing within the route bound. A firm quote would spend the same reads again to say so, every
+      // tick, for a position that may stay that way for most of the LIF ramp. An economic skip like
+      // `quoteUnprofitable` below: no backoff, re-read once the cached reading expires.
+      if (
+        needsSwap &&
+        candidate.exactEstimate &&
+        candidate.routeOut !== null &&
+        candidate.routeOut < requiredOut(liquidationPlan, minSurplusBps)
+      ) {
+        counters.quoteUnprofitable += 1
+        retryWorthy.add(label)
+        logger.info('quote.skipped_on_depth', {
+          id: label,
+          marketId: pair.id,
+          borrower: pair.borrower,
+          collateralIndex: liquidationPlan.collateralIndex,
+          postMaturityMode: liquidationPlan.postMaturityMode,
+          estimatedOut: candidate.routeOut,
+          requiredOut: requiredOut(liquidationPlan, minSurplusBps)
+        })
+        continue
+      }
+      if (liquidationPlan.postMaturityMode) {
+        const slot = out.collaterals.find(entry => entry.index === liquidationPlan.collateralIndex)
+        if (slot && liquidationPlan.lif < slot.maxLif) ramping.add(label)
+      }
       attempts.set(label, spent + 1)
 
       let swapPlan: SwapPlan | null = null
@@ -1101,6 +1310,20 @@ export async function runTick(deps: {
           break
         case 'revert':
           counters.reverted += 1
+          if (isRcfRevert(result.revertData)) {
+            // The repay this plan derives is over the RCF cap the chain computes now: the position moved
+            // between the lens read and the simulation (another liquidation, a repay), or the cap
+            // rounded against us. Either way the fix is a smaller plan on fresh state, which the next
+            // tick sizes; waiting would only hand the position to someone else. No backoff, no cooldown.
+            retryWorthy.add(label)
+            rcfStrikes?.strike(label)
+            logger.warn('simulate.rcf_replan', {
+              ...fields,
+              repaidUnits: liquidationPlan.impliedRepaidUnits,
+              marginBps: rcfStrikes?.marginBps(label, seizeCapMarginBps) ?? seizeCapMarginBps
+            })
+            break
+          }
           // Back off: a sim revert (stale quote, transient unliquidatability) shouldn't re-quote +
           // re-simulate this position every block.
           pendingBackoff.add(label)
@@ -1133,6 +1356,7 @@ export async function runTick(deps: {
           submittedLabels.add(label)
           backoff.clear(label)
           revertStreaks.reset(label)
+          rcfStrikes?.clear(label)
           // A broadcast settles the position for this tick, so a lower-ranked sibling's earlier
           // failure must not still suppress it: this candidate succeeded where that one didn't.
           pendingBackoff.delete(label)
@@ -1159,6 +1383,8 @@ export async function runTick(deps: {
             // it is a flat, default-off window an operator opts into to throttle a position class, so
             // lifting it is an operator's call rather than an inference from one sibling's outcome.
             backoffExempt.add(label)
+            // Over the RCF cap at the send's own estimate: re-plan smaller next tick, as for the sim.
+            if (outcome.selector === RCF_SELECTOR) rcfStrikes?.strike(label)
             // No throttle on this path, so a persistent estimator-only revert (expired route deadline,
             // malformed calldata, a gate that keeps closing) would re-quote forever without progressing.
             // Reported, never suppressed — see RevertStreakStore.
@@ -1199,16 +1425,60 @@ export async function runTick(deps: {
     }
     for (const label of pendingBackoff) {
       if (backoffForced.has(label) || (!backoffExempt.has(label) && !retryWorthy.has(label))) {
-        backoff.record(label, chainHead)
+        // Still on the LIF ramp: the window is bounded so the bot cannot sleep through the block where
+        // the rising incentive makes this position fundable.
+        if (ramping.has(label) && deps.rampBackoffMaxBlocks !== undefined) {
+          backoff.record(label, chainHead, deps.rampBackoffMaxBlocks)
+        } else backoff.record(label, chainHead)
       }
     }
     logger.info('tick.end', {
       ...counters,
       firmCalls,
       firmCallsUnknown,
+      // eth_calls this tick's exact depth readings spent (cache hits cost none), against its budget.
+      exactReads: exact?.spent() ?? 0,
       durationMs: Math.round(performance.now() - startedAt),
       complete
     })
   }
   return counters
+}
+
+/** `RecoveryCloseFactorConditionsViolated()` — Midnight's RCF cap refusing a normal-mode repay. */
+export const RCF_SELECTOR = toFunctionSelector('RecoveryCloseFactorConditionsViolated()')
+
+/** True when revert data (bubbled through the Executor) is Midnight's RCF error. */
+export const isRcfRevert = (revertData: string | undefined | null): boolean =>
+  typeof revertData === 'string' && revertData.slice(0, 10).toLowerCase() === RCF_SELECTOR
+
+/**
+ * RCF reverts per position, and the cap margin they earn it. A revert that re-plans on fresh state
+ * at the same margin and rounds the same way would repeat, so each strike widens the margin shaved off
+ * the repay cap (x4 per strike, up to {@link RCF_MAX_MARGIN_BPS}) until a broadcast clears it.
+ */
+export type RcfStrikes = {
+  strike: (label: string) => void
+  clear: (label: string) => void
+  /** The margin to size this position at; `base` while it has no strike. */
+  marginBps: (label: string, base: number) => number
+}
+
+export const RCF_MAX_MARGIN_BPS = 2_000
+
+export const createRcfStrikes = (): RcfStrikes => {
+  const strikes = new Map<string, number>()
+  return {
+    strike: label => {
+      strikes.set(label, (strikes.get(label) ?? 0) + 1)
+    },
+    clear: label => {
+      strikes.delete(label)
+    },
+    marginBps: (label, base) => {
+      const count = strikes.get(label) ?? 0
+      if (count === 0) return base
+      return Math.min(RCF_MAX_MARGIN_BPS, Math.max(base, 1) * 4 ** count)
+    }
+  }
 }

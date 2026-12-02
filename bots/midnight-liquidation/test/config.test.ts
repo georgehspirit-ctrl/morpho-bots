@@ -479,6 +479,50 @@ describe('loadConfig', () => {
     expect(config.venues.enabled).toEqual(['lifi'])
   })
 
+  it('runs 4663 on the on-chain venue alone unless an unproven venue is opted into', () => {
+    const rhc = (extra: Record<string, string | undefined> = {}) =>
+      loadConfig(
+        baseEnv({
+          CHAIN_ID: '4663',
+          ENABLE_LIFI: 'true',
+          LIFI_API_KEY: 'k',
+          RIALTO_API_KEY: 'r',
+          ...extra
+        })
+      ).venues.enabled
+    expect(rhc()).toEqual(['uniswap-rhc'])
+    expect(rhc({ ENABLE_LIFI_ON_RHC: 'true' })).toEqual(['uniswap-rhc', 'lifi'])
+    expect(rhc({ ENABLE_RIALTO: 'true' })).toEqual(['uniswap-rhc', 'rialto'])
+    expect(() => rhc({ ENABLE_RIALTO: 'true', RIALTO_API_KEY: undefined })).toThrow(
+      /ENABLE_RIALTO=true needs RIALTO_API_KEY/
+    )
+    expect(() => rhc({ ENABLE_UNISWAP_RHC: 'false' })).toThrow(/No venues enabled/)
+  })
+
+  it('never enables Rialto on its key alone', () => {
+    const config = loadConfig(baseEnv({ RIALTO_API_KEY: 'r' }), deps)
+    expect(config.venues.enabled).toEqual(['0x'])
+  })
+
+  it('reads the exact-reading budget knobs', () => {
+    const config = loadConfig(
+      baseEnv({ EXACT_QUOTE_TTL_MS: '1500', EXACT_READS_PER_TICK: '0', EXACT_QUOTE_BUCKET_BITS: '0' }),
+      deps
+    )
+    expect(config.quoting.exactReads).toEqual({
+      ttlMs: 1500,
+      bucketBits: 0,
+      budgetPerTick: 0,
+      maxConcurrent: 6
+    })
+    expect(loadConfig(baseEnv(), deps).quoting.exactReads).toEqual({
+      ttlMs: 15_000,
+      bucketBits: 7,
+      budgetPerTick: 48,
+      maxConcurrent: 6
+    })
+  })
+
   it('throws when no venue is enabled and bad-debt-only is not opted into', () => {
     expect(() => loadConfig(baseEnv({ ZEROX_API_KEY: undefined }), deps)).toThrow(
       /No venues enabled/

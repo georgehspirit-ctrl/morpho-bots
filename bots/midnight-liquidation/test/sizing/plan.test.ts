@@ -11,7 +11,8 @@ import {
   planCandidates,
   planSurplus as planSurplusOf,
   planWithReason,
-  probedCandidateCap
+  probedCandidateCap,
+  resizePlan
 } from '../../src/sizing/plan'
 
 const MAX_LIF = 1036269430051813471n
@@ -135,6 +136,32 @@ describe('plan', () => {
       repaidUnits: 0n,
       postMaturityMode: true
     })
+  })
+
+  it('clears the whole debt past maturity whatever the margin, leaving no dust', () => {
+    // The margin guards normal-mode RCF drift; on the full-debt cap it would leave margin x debt
+    // behind on every pass, a remainder too small to ever clear. The exact-debt seize derives
+    // exactly the debt.
+    const input = inputWithSlot(
+      { amt: 2000n * WAD },
+      { blockTimestamp: 6000n, maturity: 2000n, healthy: true }
+    )
+    const sized = plan(input, { seizeCapMarginBps: 30 })
+    expect(sized).toMatchObject({
+      seizedAssets: maxSeizeForCap(1000n * WAD, ORACLE_PRICE_SCALE, MAX_LIF),
+      postMaturityMode: true
+    })
+    expect(sized?.impliedRepaidUnits).toBe(1000n * WAD)
+  })
+
+  it('resizes a plan to a smaller seize with its repay re-derived', () => {
+    const input = inputWithSlot({ amt: 2000n * WAD }, { rcfThreshold: WAD })
+    const whole = plan(input) as LiquidationPlan
+    const half = resizePlan(whole, whole.seizedAssets / 2n)
+    expect(half.seizedAssets).toBe(whole.seizedAssets / 2n)
+    expect(half.lif).toBe(whole.lif)
+    expect(half.impliedRepaidUnits).toBeLessThanOrEqual(whole.impliedRepaidUnits / 2n + 1n)
+    expect(half.impliedRepaidUnits).toBeGreaterThanOrEqual(whole.impliedRepaidUnits / 2n - 1n)
   })
 
   it('realizes fully bad debt with zero seized assets and zero repaid units', () => {

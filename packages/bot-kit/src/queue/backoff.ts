@@ -8,8 +8,12 @@
 export type Backoff = {
   /** True if the position is currently backed off (recorded a failure and the cooldown hasn't elapsed). */
   shouldSkip: (label: string, block: bigint) => boolean
-  /** Record a failure at `block`; the next attempt is allowed after an exponentially growing delay. */
-  record: (label: string, block: bigint) => void
+  /**
+   * Record a failure at `block`; the next attempt is allowed after an exponentially growing delay.
+   * `capBlocks`, when given, bounds this one window below the configured maximum — for a caller that
+   * knows the position's outlook changes faster than the exponential would sample it.
+   */
+  record: (label: string, block: bigint, capBlocks?: bigint) => void
   /** Clear the position's backoff (call on a successful submit). */
   clear: (label: string) => void
   /** Number of positions currently tracked. */
@@ -33,11 +37,12 @@ export function createBackoff(opts: { baseBlocks: bigint; maxBlocks: bigint }): 
       const entry = entries.get(label)
       return entry !== undefined && block < entry.until
     },
-    record(label, block) {
+    record(label, block, capBlocks) {
       const attempts = (entries.get(label)?.attempts ?? 0) + 1
       const shift = BigInt(Math.min(attempts - 1, MAX_SHIFT))
       const wait = baseBlocks << shift
-      entries.set(label, { attempts, until: block + (wait < maxBlocks ? wait : maxBlocks) })
+      const bound = capBlocks !== undefined && capBlocks < maxBlocks ? capBlocks : maxBlocks
+      entries.set(label, { attempts, until: block + (wait < bound ? wait : bound) })
     },
     clear(label) {
       entries.delete(label)
