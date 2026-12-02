@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Policy } from '../src/policy'
 
 import { EXECUTOR_SELECTOR, PolicyViolationError } from '../src/policy'
-import { createAccountSigner, createSigner } from '../src/signer'
+import { createAccountSigner, createSigner, withGasHeadroom } from '../src/signer'
 
 // The `eth_estimateGas` these tests mock (0x5208). The signer returns it so the queue can price its
 // own bump ladder against the spend ceiling.
@@ -84,6 +84,38 @@ describe('createSigner', () => {
     })
     expect(result).toMatchObject({ nonce: 5, txHash: expect.any(String), gas: STUB_GAS })
     expect(result.broadcastUnknown).toBeUndefined()
+  })
+
+  it('signs the estimate plus its gas headroom, so a costlier path at inclusion still fits', async () => {
+    let signedGas: bigint | undefined
+    mockRpc({
+      eth_chainId: `0x${base.id.toString(16)}`,
+      eth_getTransactionCount: '0x5',
+      eth_estimateGas: '0x5208',
+      eth_getBlockByNumber: { baseFeePerGas: '0x7' },
+      eth_sendRawTransaction: (body: RpcBody) => {
+        signedGas = parseTransaction(body.params?.[0] as Hex).gas
+        return signedTransactionHash(body)
+      }
+    })
+    const { send } = createSigner({ ...CONFIG, policy: POLICY, gasHeadroomBps: 2500 })
+    const result = await send({
+      to: EXECUTOR,
+      data: EXECUTOR_SELECTOR,
+      maxFeePerGas: 1_000_000_000n,
+      maxPriorityFeePerGas: 1_000_000n
+    })
+    // 21,000 estimated, 26,250 signed: the limit on the wire, not just the one reported back.
+    expect(signedGas).toBe(26_250n)
+    expect(result.gas).toBe(26_250n)
+  })
+
+  it('caps the headroom at the policy gas ceiling and leaves 0 bps as the bare estimate', () => {
+    expect(withGasHeadroom(1_000_000n, 2500)).toBe(1_250_000n)
+    expect(withGasHeadroom(1_000_000n, 0)).toBe(1_000_000n)
+    expect(withGasHeadroom(14_000_000n, 2500, 15_000_000n)).toBe(15_000_000n)
+    // Already over the ceiling: left as estimated, for the policy to deny as it always did.
+    expect(withGasHeadroom(16_000_000n, 2500, 15_000_000n)).toBe(16_000_000n)
   })
 
   it('uses a caller-provided local account through the same send path', async () => {
