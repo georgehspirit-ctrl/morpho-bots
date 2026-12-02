@@ -1,7 +1,15 @@
 import type { Address, Client, Hex } from 'viem'
 
-import { encodeAbiParameters, encodeFunctionData, encodePacked, getAddress } from 'viem'
-import { multicall } from 'viem/actions'
+import { tryCatch } from '@repo/utils'
+import {
+  decodeFunctionResult,
+  encodeAbiParameters,
+  encodeFunctionData,
+  encodePacked,
+  getAddress,
+  keccak256
+} from 'viem'
+import { call, multicall } from 'viem/actions'
 
 import type { QuoteParameters, Swap, SwapStep } from '../types'
 
@@ -36,7 +44,10 @@ export const RHC_UNISWAP = {
   universalRouter: getAddress('0x8876789976dEcBfCbBbe364623C63652db8C0904'),
   permit2: getAddress('0x000000000022D473030F116dDEE9F6B43aC78BA3'),
   weth: getAddress('0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73'),
-  multicall3: getAddress('0xcA11bde05977b3631167028862bE2a173976CA11')
+  multicall3: getAddress('0xcA11bde05977b3631167028862bE2a173976CA11'),
+  v3Factory: getAddress('0x1f7d7550B1b028f7571E69A784071F0205FD2EfA'),
+  // StateView reads a v4 pool's liquidity by id; its poolManager() is the PoolManager the router uses.
+  v4StateView: getAddress('0xF3334192D15450CdD385c8B70e03f9A6bD9E673b')
 } as const
 
 const V3_FEES = [100, 500, 3000, 10_000] as const
@@ -50,11 +61,13 @@ const V4_KEYS = [
 ] as const
 
 /**
- * Quotes per `eth_call`. A quote that crosses many initialized ticks can cost a few million gas, and
- * Multicall3 forwards all remaining gas to each sub-call in turn, so a long batch lets one expensive
- * route starve the ones after it. Four keeps every batch well inside a 16M call.
+ * Gas ceiling of ONE quote's eth_call. An ordinary swap through a few initialized ticks quotes in well
+ * under 300k; this leaves room for a deep, many-tick fill while bounding the swap that has run out of
+ * liquidity and walks empty tick words to the end of the range (thousands of cold reads).
  */
-const QUOTES_PER_CALL = 4
+const QUOTE_GAS = 2_000_000n
+/** How long a pair's live-route set is reused, in ms. Pools are created rarely; liquidity re-read on expiry. */
+const ROUTES_TTL_MS = 10 * 60_000
 /**
  * How long a quote is reused, in ms. The tick costs a candidate and, moments later, firm-quotes the
  * same (pair, size); reusing the reading saves the second batch. Shorter than the bot's block poll, so
@@ -169,6 +182,40 @@ const PERMIT2_ABI = [
   }
 ] as const
 
+const V3_FACTORY_ABI = [
+  {
+    type: 'function',
+    name: 'getPool',
+    stateMutability: 'view',
+    inputs: [
+      { name: 'tokenA', type: 'address' },
+      { name: 'tokenB', type: 'address' },
+      { name: 'fee', type: 'uint24' }
+    ],
+    outputs: [{ name: 'pool', type: 'address' }]
+  }
+] as const
+
+const V3_POOL_ABI = [
+  {
+    type: 'function',
+    name: 'liquidity',
+    stateMutability: 'view',
+    inputs: [],
+    outputs: [{ name: '', type: 'uint128' }]
+  }
+] as const
+
+const V4_STATE_VIEW_ABI = [
+  {
+    type: 'function',
+    name: 'getLiquidity',
+    stateMutability: 'view',
+    inputs: [{ name: 'poolId', type: 'bytes32' }],
+    outputs: [{ name: 'liquidity', type: 'uint128' }]
+  }
+] as const
+
 /** UniversalRouter command and V4Router actions (Commands.sol / Actions.sol). */
 const V4_SWAP = '0x10' as const
 const ACTION_SWAP_EXACT_IN_SINGLE = '06'
@@ -202,12 +249,34 @@ type PoolKey = {
   hooks: Address
 }
 
+type V3Pool = { a: Address; b: Address; fee: number }
+
 /** One candidate route, as quoted. `label` is for logs: `v3:3000`, `v3:3000>weth:500`, `v4:3000/60`. */
 export type RhcRoute =
-  | { kind: 'v3'; label: string; path: Hex }
+  | { kind: 'v3'; label: string; path: Hex; pools: V3Pool[] }
   | { kind: 'v4'; label: string; poolKey: PoolKey; zeroForOne: boolean }
 
 export type RhcBestRoute = { route: RhcRoute; amountOut: bigint }
+
+const v3Key = (p: V3Pool) => {
+  const [x, y] = p.a.toLowerCase() < p.b.toLowerCase() ? [p.a, p.b] : [p.b, p.a]
+  return `${getAddress(x)}:${getAddress(y)}:${p.fee}`
+}
+
+/** PoolIdLibrary.toId: keccak256(abi.encode(PoolKey)). */
+export const v4PoolId = (key: PoolKey): Hex =>
+  keccak256(
+    encodeAbiParameters(
+      [
+        { type: 'address' },
+        { type: 'address' },
+        { type: 'uint24' },
+        { type: 'int24' },
+        { type: 'address' }
+      ],
+      [key.currency0, key.currency1, key.fee, key.tickSpacing, key.hooks]
+    )
+  )
 
 /** Every hookless route this venue considers for `tokenIn -> tokenOut`, in a fixed order. */
 export function rhcRoutes(tokenIn: Address, tokenOut: Address): RhcRoute[] {
@@ -218,7 +287,8 @@ export function rhcRoutes(tokenIn: Address, tokenOut: Address): RhcRoute[] {
     routes.push({
       kind: 'v3',
       label: `v3:${fee}`,
-      path: encodePacked(['address', 'uint24', 'address'], [a, fee, b])
+      path: encodePacked(['address', 'uint24', 'address'], [a, fee, b]),
+      pools: [{ a, b, fee }]
     })
   }
   const weth = RHC_UNISWAP.weth
@@ -230,7 +300,11 @@ export function rhcRoutes(tokenIn: Address, tokenOut: Address): RhcRoute[] {
         path: encodePacked(
           ['address', 'uint24', 'address', 'uint24', 'address'],
           [a, fee, weth, V3_WETH_HOP_FEE, b]
-        )
+        ),
+        pools: [
+          { a, b: weth, fee },
+          { a: weth, b, fee: V3_WETH_HOP_FEE }
+        ]
       })
     }
   }
@@ -356,6 +430,80 @@ export function createRhcUniswapVenue(deps: { client: Client; chainId: number })
     throw new Error(`uniswap-rhc is pinned to chain ${RHC_UNISWAP.chainId}, not ${deps.chainId}`)
   }
   const cache = new Map<string, { at: number; value: Promise<RhcBestRoute | null> }>()
+  const live = new Map<string, { at: number; value: Promise<RhcRoute[]> }>()
+
+  // Which routes have in-range liquidity in EVERY pool they cross. Cheap views (getPool, liquidity),
+  // so they batch safely through Multicall3; cached per pair because pools appear rarely.
+  const discover = async (tokenIn: Address, tokenOut: Address): Promise<RhcRoute[]> => {
+    const routes = rhcRoutes(tokenIn, tokenOut)
+    const v3Pools = new Map<string, V3Pool>()
+    for (const route of routes) {
+      if (route.kind !== 'v3') continue
+      for (const pool of route.pools) v3Pools.set(v3Key(pool), pool)
+    }
+    const v3List = [...v3Pools.values()]
+    const v4List = routes.filter((r): r is Extract<RhcRoute, { kind: 'v4' }> => r.kind === 'v4')
+    const views = (await multicall(deps.client, {
+      allowFailure: true,
+      multicallAddress: RHC_UNISWAP.multicall3,
+      contracts: [
+        ...v3List.map(p => ({
+          address: RHC_UNISWAP.v3Factory,
+          abi: V3_FACTORY_ABI,
+          functionName: 'getPool',
+          args: [p.a, p.b, p.fee]
+        })),
+        ...v4List.map(r => ({
+          address: RHC_UNISWAP.v4StateView,
+          abi: V4_STATE_VIEW_ABI,
+          functionName: 'getLiquidity',
+          args: [v4PoolId(r.poolKey)]
+        }))
+      ]
+    } as never)) as unknown as { status: 'success' | 'failure'; result?: unknown }[]
+    const poolAddress = new Map<string, Address>()
+    v3List.forEach((p, i) => {
+      const r = views[i]
+      if (r?.status === 'success' && typeof r.result === 'string' && BigInt(r.result) !== 0n) {
+        poolAddress.set(v3Key(p), getAddress(r.result))
+      }
+    })
+    const v4Live = new Set<string>()
+    v4List.forEach((r, i) => {
+      const v = views[v3List.length + i]
+      if (v?.status === 'success' && typeof v.result === 'bigint' && v.result > 0n) v4Live.add(r.label)
+    })
+    const addresses = [...poolAddress.values()]
+    const liquidity = (await multicall(deps.client, {
+      allowFailure: true,
+      multicallAddress: RHC_UNISWAP.multicall3,
+      contracts: addresses.map(address => ({ address, abi: V3_POOL_ABI, functionName: 'liquidity' }))
+    } as never)) as unknown as { status: 'success' | 'failure'; result?: unknown }[]
+    const v3Live = new Set<string>()
+    addresses.forEach((address, i) => {
+      const r = liquidity[i]
+      if (r?.status === 'success' && typeof r.result === 'bigint' && r.result > 0n) v3Live.add(address)
+    })
+    return routes.filter(route =>
+      route.kind === 'v4'
+        ? v4Live.has(route.label)
+        : route.pools.every(p => {
+            const address = poolAddress.get(v3Key(p))
+            return address !== undefined && v3Live.has(address)
+          })
+    )
+  }
+
+  const liveRoutes = (tokenIn: Address, tokenOut: Address) => {
+    const key = `${getAddress(tokenIn)}:${getAddress(tokenOut)}`
+    const now = Date.now()
+    const hit = live.get(key)
+    if (hit && now - hit.at < ROUTES_TTL_MS) return hit.value
+    const value = discover(tokenIn, tokenOut)
+    value.catch(() => live.delete(key))
+    live.set(key, { at: now, value })
+    return value
+  }
 
   const read = async (
     tokenIn: Address,
@@ -363,28 +511,36 @@ export function createRhcUniswapVenue(deps: { client: Client; chainId: number })
     amountIn: bigint
   ): Promise<RhcBestRoute | null> => {
     if (amountIn <= 0n || amountIn > MAX_UINT128) return null
-    const routes = rhcRoutes(tokenIn, tokenOut)
-    const batches: RhcRoute[][] = []
-    for (let i = 0; i < routes.length; i += QUOTES_PER_CALL) {
-      batches.push(routes.slice(i, i + QUOTES_PER_CALL))
-    }
-    // Typed at the boundary: viem's multicall generics cannot follow a mixed-ABI contract list.
-    const results = (await Promise.all(
-      batches.map(batch =>
-        multicall(deps.client, {
-          allowFailure: true,
-          multicallAddress: RHC_UNISWAP.multicall3,
-          contracts: batch.map(route => quoteCall(route, amountIn))
-        } as never)
-      )
-    )) as unknown as { status: 'success' | 'failure'; result?: unknown }[][]
-    const flat = results.flat()
+    const routes = await liveRoutes(tokenIn, tokenOut)
+    // Each quote is its own eth_call with its own gas ceiling. A swap that outruns its pool's liquidity
+    // walks empty tick words to the end of the price range, which costs gas in proportion to the range,
+    // not the trade; in a shared Multicall3 batch that one route took the gas every route after it
+    // needed. Capped alone, it only fails itself — a route that cannot fill inside the cap is one this
+    // bot would never want to sell into.
+    const outs = await Promise.all(
+      routes.map(async route => {
+        const spec = quoteCall(route, amountIn)
+        const { data, error } = await tryCatch(
+          call(deps.client, {
+            to: spec.address,
+            gas: QUOTE_GAS,
+            data: encodeFunctionData(spec as never)
+          })
+        )
+        if (error || !data?.data || data.data === '0x') return null
+        const decoded = decodeFunctionResult({
+          abi: spec.abi,
+          functionName: spec.functionName,
+          data: data.data
+        } as never) as unknown as readonly unknown[]
+        const amountOut = decoded[0]
+        return typeof amountOut === 'bigint' && amountOut > 0n ? amountOut : null
+      })
+    )
     let best: RhcBestRoute | null = null
-    for (const [i, r] of flat.entries()) {
+    for (const [i, amountOut] of outs.entries()) {
       const route = routes[i]
-      if (!route || r.status !== 'success' || !Array.isArray(r.result)) continue
-      const amountOut: unknown = r.result[0]
-      if (typeof amountOut !== 'bigint' || amountOut <= 0n) continue
+      if (!route || amountOut === null) continue
       if (best === null || amountOut > best.amountOut) best = { route, amountOut }
     }
     return best
