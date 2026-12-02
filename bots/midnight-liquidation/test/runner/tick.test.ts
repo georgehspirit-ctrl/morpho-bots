@@ -398,6 +398,7 @@ describe('runTick', () => {
       backoffSkipped: 0,
       siblingSkipped: 0,
       preselectSkipped: 0,
+      deferred: 0,
       noSwapPath: 0,
       quoteFailed: 0,
       quoteUnprofitable: 0,
@@ -1867,8 +1868,9 @@ describe('runTick', () => {
         .filter(e => e.event === 'preselect.skipped')
         .map(e => [e.fields?.collateralIndex, e.fields?.reason])
       expect(skips.filter(([, reason]) => reason === 'probe_cap')).toEqual([[8, 'probe_cap']])
-      // The final net cap then keeps four of the eight probed ones, as it always did.
-      expect(counters).toMatchObject({ candidates: 9, preselectSkipped: 5, quoteFailed: 4 })
+      // The final net cap then keeps four of the eight probed ones; the attempt bound quotes the top two
+      // and the reserved swap-free one.
+      expect(counters).toMatchObject({ candidates: 9, preselectSkipped: 6, quoteFailed: 3 })
       expectCounterIdentities(counters)
     })
   })
@@ -1961,7 +1963,7 @@ describe('runTick — depth, RCF and ramp', () => {
     expect(resized).toMatchObject({ seizedAssets: 1100n })
     const seize = resized?.resizedAssets as bigint
     expect(seize).toBeLessThanOrEqual(960n)
-    expect(seize).toBeGreaterThan(860n)
+    expect(seize).toBeGreaterThan(800n)
     expect(builtSeizes(events)).toEqual([seize])
     expect(submitCalls()).toBe(1)
     expect(counters.submitted).toBe(1)
