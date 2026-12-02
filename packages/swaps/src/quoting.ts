@@ -38,6 +38,21 @@ import { priceZerox, quoteZerox } from './venues/zerox'
 export type LocalVenue = { quote: (params: QuoteParameters) => Promise<Swap> }
 export type LocalVenues = Partial<Record<'uniswap-rhc', LocalVenue>>
 
+/**
+ * Whether a venue can sell the Executor's whole live balance at execution time
+ * ({@link QuoteParameters.sellBalance}). Only `uniswap-rhc` builds such calldata; every HTTP venue
+ * returns calldata for a fixed `amountIn`, which a balance sale must never be handed: short of it the
+ * swap reverts, over it the rest is stranded on the Executor.
+ */
+export const canSellBalance = (venue: Venue): boolean => venue === 'uniswap-rhc'
+
+/**
+ * Whether a venue's firm quote is an `eth_call` against the pools themselves, so an exact reading of
+ * the same pair and size already says what it will answer. `uniswap-rhc` only; every other venue is an
+ * HTTP API whose answer no on-chain reading predicts.
+ */
+export const isOnChainVenue = (venue: Venue): boolean => venue === 'uniswap-rhc'
+
 /** A firm-quote dispatch entry: a routing-file entry, or a venue whose adapter lives on chain. */
 export type VenueEntry = SwapConfigEntry | { venue: 'uniswap-rhc' }
 
@@ -726,7 +741,17 @@ export function composeMultiVenueQuoting(deps: {
 
     const ranked = select(pair, amountIn, referenceAmountOut)
     const estimates = new Map(ranked.map(estimate => [estimate.venue, estimate]))
-    const order = [...estimates.keys(), ...venues.filter(venue => !estimates.has(venue))]
+    // An on-chain venue goes first whatever the curve says: it reads the pools' real depth at this
+    // exact size, spends no rate budget, and is the venue proven through the Executor's callback, so
+    // the HTTP venues are the fallback behind it. It never joins the probe ladder, so the curve is
+    // never `trusted` while it is enabled and its failure always falls through to them.
+    const onChain = venues.filter(venue => venue === 'uniswap-rhc' && local[venue] !== undefined)
+    const order = [
+      ...onChain,
+      ...[...estimates.keys(), ...venues.filter(venue => !estimates.has(venue))].filter(
+        venue => !onChain.includes(venue)
+      )
+    ]
     if (ranked.length === 0) {
       logger.info('select.cold_default', {
         ...correlation,
@@ -789,6 +814,16 @@ export function composeMultiVenueQuoting(deps: {
       const { counted, calls } = countingClient(httpClient)
       let lastReason: QuoteFailureReason = 'no_route'
       for (const venue of order) {
+        // A balance sale is never handed to a fixed-amount venue (see `canSellBalance`). Skipped
+        // without touching `lastReason`, so the failure reported is the reason of a venue that quoted.
+        if (request.sellBalance === true && !canSellBalance(venue)) {
+          logger.info('quote.balance_unsupported', {
+            ...correlation,
+            venue,
+            collateral: collateralToken
+          })
+          continue
+        }
         const outcome = await firmQuoteVenue({
           httpClient: counted,
           chainId,

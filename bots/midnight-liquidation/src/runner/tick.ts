@@ -2,7 +2,7 @@ import type { Backoff, CooldownStore, Logger, SimulateResult, SubmitOutcome } fr
 import type { QuoteOutcome, SwapPlan, Venue, VenueCostEstimate, VenuePair } from '@repo/swaps'
 import type { Address } from 'viem'
 
-import { curveIsTrusted, venuePairKey } from '@repo/swaps'
+import { canSellBalance, curveIsTrusted, isOnChainVenue, venuePairKey } from '@repo/swaps'
 import { assertNever, lensKey, tryCatch } from '@repo/utils'
 import { formatUnits, toFunctionSelector } from 'viem'
 
@@ -1245,10 +1245,22 @@ export async function runTick(deps: {
   // against — the budget is HTTP calls per candidate, not candidates worked.
   let firmCalls: number | null = null
   let firmCallsUnknown = 0
+  const countFirmCalls = (quote: QuoteOutcome) => {
+    if (typeof quote.firmCalls === 'number') firmCalls = (firmCalls ?? 0) + quote.firmCalls
+    else firmCallsUnknown += 1
+  }
+  // The exact reading is the whole answer only when the on-chain venue is the only one enabled. A
+  // fallback HTTP venue can still fill what the pools cannot, so with one enabled every candidate goes
+  // to the firm-quote walk (on-chain venue first), and its failure backs off exactly as it did before
+  // the on-chain venue existed.
+  const exactIsWhole = exact !== undefined && routing.venues.every(isOnChainVenue)
+  // An enabled venue that sells fixed amounts only: a close-out it is handed goes as its seize-exact.
+  const fixedAmountFallback = routing.venues.some(venue => !canSellBalance(venue))
   try {
     let rank = 0
     for (const candidate of kept) {
-      const { pair, label, out, plan: liquidationPlan, surplus, surplusUsd } = candidate
+      const { pair, label, out, surplus, surplusUsd } = candidate
+      let liquidationPlan = candidate.plan
       rank += 1
       // One liquidation per position per tick: a higher-ranked sibling already went out, and these
       // alternatives would each be a second `liquidate` against the same debt.
@@ -1336,6 +1348,7 @@ export async function runTick(deps: {
       const gas = gasFor(out.market.loanToken)
       if (
         needsSwap &&
+        exactIsWhole &&
         candidate.exactEstimate &&
         candidate.routeOut !== null &&
         candidate.exactAt !== null &&
@@ -1364,9 +1377,29 @@ export async function runTick(deps: {
 
       let swapPlan: SwapPlan | null = null
       if (needsSwap) {
-        const quote = await quoteFor(liquidationPlan, out, label)
-        if (typeof quote.firmCalls === 'number') firmCalls = (firmCalls ?? 0) + quote.firmCalls
-        else firmCallsUnknown += 1
+        let quote = await quoteFor(liquidationPlan, out, label)
+        countFirmCalls(quote)
+        // A close-out sells the Executor's live balance, which only the on-chain venue can (the walk
+        // hands it to no other). When that venue could not, the same pass goes to the fixed-amount
+        // fallback venues as the seize-exact plan the bot sent before close-outs existed.
+        if (
+          quote.kind === 'failed' &&
+          liquidationPlan.closeOut === true &&
+          liquidationPlan.seizeExact !== undefined &&
+          fixedAmountFallback
+        ) {
+          logger.info('quote.closeout_fallback', {
+            id: label,
+            marketId: pair.id,
+            borrower: pair.borrower,
+            collateralIndex: liquidationPlan.collateralIndex,
+            reason: quote.reason,
+            seizedAssets: liquidationPlan.seizeExact.seizedAssets
+          })
+          liquidationPlan = liquidationPlan.seizeExact
+          quote = await quoteFor(liquidationPlan, out, label)
+          countFirmCalls(quote)
+        }
         if (quote.kind === 'no_config') {
           counters.noSwapPath += 1
           pendingCooldown.add(label)
@@ -1391,10 +1424,11 @@ export async function runTick(deps: {
             continue
           }
           counters.quoteFailed += 1
-          // With the on-chain venue, `no_route` and `bad_route` are facts about the pools' depth at
-          // this size, which moves with every trade: retried next tick like an economic refusal, never
-          // a 4-128 s backoff for the whole position.
-          if (exact && (quote.reason === 'no_route' || quote.reason === 'bad_route')) {
+          // With the on-chain venue alone, `no_route` and `bad_route` are facts about the pools' depth
+          // at this size, which moves with every trade: retried next tick like an economic refusal,
+          // never a 4-128 s backoff for the whole position. With a fallback HTTP venue the reason is
+          // that venue's (the walk reports the last), and it backs off as it always did.
+          if (exactIsWhole && (quote.reason === 'no_route' || quote.reason === 'bad_route')) {
             retryWorthy.add(label)
             continue
           }

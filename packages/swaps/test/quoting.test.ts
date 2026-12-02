@@ -4,7 +4,7 @@ import { getAddress, isAddressEqual } from 'viem'
 import { describe, expect, it, vi } from 'vitest'
 
 import type { HttpVenue, RateLimitedClient } from '../src/http-client'
-import type { QuoteLogger, QuoteRequest } from '../src/quoting'
+import type { LocalVenues, QuoteLogger, QuoteRequest } from '../src/quoting'
 import type { QuoteOutcome, Swap, Venue } from '../src/types'
 import type { Unwrapper } from '../src/unwrappers/resolve'
 
@@ -176,6 +176,8 @@ function composeMulti(
     clamped?: boolean
     ageMs?: number
     swapFreeWithoutVenues?: boolean
+    /** On-chain venues, wired as the bot wires `uniswap-rhc`. */
+    local?: LocalVenues
     /** Runs after the pair is recorded, so a suite can hang, reject, or throw the sweep itself. */
     refresh?: (pair: { collateral: Address; loan: Address }) => Promise<void>
   } = {}
@@ -200,6 +202,7 @@ function composeMulti(
     maxRouteImpactBps: 500, // floor = 950
     unwrappers: options.unwrappers ?? [],
     swapFreeWithoutVenues: options.swapFreeWithoutVenues ?? false,
+    ...(options.local ? { local: options.local } : {}),
     refresh: pair => {
       refreshed.push(pair)
       return options.refresh?.(pair) ?? Promise.resolve()
@@ -979,6 +982,95 @@ describe('curve-predicted min-out denominator', () => {
     expect(sent).toHaveLength(2)
     expect(sent[0]?.slippageBps).toBe('420')
     expect(outcome.kind).toBe('swap')
+  })
+})
+
+describe('on-chain venue first, HTTP venues as the fallback', () => {
+  const RHC_ROUTER = getAddress('0x9999999999999999999999999999999999999999')
+  // A stand-in for `uniswap-rhc`: a fixed pool output, or no pool at all.
+  const rhc = (out: bigint | 'no_route') => {
+    const calls: { amountIn: bigint; sellBalance: boolean | undefined }[] = []
+    const local: LocalVenues = {
+      'uniswap-rhc': {
+        quote: async params => {
+          calls.push({ amountIn: params.amountIn, sellBalance: params.sellBalance })
+          if (out === 'no_route') throw new QuoteError('no_route', 'no pool fills it')
+          return {
+            spender: RHC_ROUTER,
+            target: RHC_ROUTER,
+            value: 0n,
+            callData: '0xabcdef',
+            amountIn: { source: 'fixed', value: params.amountIn },
+            expectedAmountOut: out,
+            // At the floor, as the real venue's min-out is, so no second pass re-quotes it.
+            amountOutMinimum: params.minAcceptableAmountOut,
+            minOutSource: 'venue'
+          }
+        }
+      }
+    }
+    return { local, calls }
+  }
+
+  it('quotes the on-chain venue first even when the curve ranks LiFi higher', async () => {
+    const { local, calls } = rhc(1000n)
+    const { quoteFor, events } = composeMulti(
+      ['uniswap-rhc', 'lifi'],
+      [{ venue: 'lifi', expectedOut: 1100n }],
+      multiHttp({ lifi: lifiBody('1100') }),
+      { local }
+    )
+    const outcome = await quoteFor(REQUEST)
+    expect(outcome.kind).toBe('swap')
+    expect(finalSpender(outcome)).toBe(RHC_ROUTER)
+    expect(calls).toHaveLength(1)
+    expect(events.find(e => e.event === 'select.ok')?.fields).toMatchObject({ venue: 'uniswap-rhc' })
+  })
+
+  it('falls through to LiFi when no pool fills the sale', async () => {
+    const { local, calls } = rhc('no_route')
+    const { quoteFor, events } = composeMulti(
+      ['uniswap-rhc', 'lifi'],
+      [{ venue: 'lifi', expectedOut: 990n }],
+      multiHttp({ lifi: lifiBody('990') }),
+      { local }
+    )
+    const outcome = await quoteFor(REQUEST)
+    expect(outcome.kind).toBe('swap')
+    expect(finalSpender(outcome)).toBe(LIFI_SPENDER)
+    expect(calls).toHaveLength(1)
+    expect(events.filter(e => e.event === 'quote.failed').map(e => e.fields.venue)).toEqual([
+      'uniswap-rhc'
+    ])
+  })
+
+  it('falls through to LiFi when the pools pay under the route bound', async () => {
+    const { local } = rhc(900n)
+    const { quoteFor } = composeMulti(
+      ['uniswap-rhc', 'lifi'],
+      [{ venue: 'lifi', expectedOut: 990n }],
+      multiHttp({ lifi: lifiBody('990') }),
+      { local }
+    )
+    const outcome = await quoteFor(REQUEST)
+    expect(outcome.kind).toBe('swap')
+    expect(finalSpender(outcome)).toBe(LIFI_SPENDER)
+  })
+
+  it('never hands a balance sale to a fixed-amount venue', async () => {
+    const { local, calls } = rhc('no_route')
+    const { quoteFor, events } = composeMulti(
+      ['uniswap-rhc', 'lifi'],
+      [{ venue: 'lifi', expectedOut: 990n }],
+      multiHttp({ lifi: lifiBody('990') }),
+      { local }
+    )
+    const outcome = await quoteFor({ ...REQUEST, sellBalance: true })
+    expect(outcome).toMatchObject({ kind: 'failed', reason: 'no_route', firmCalls: 0 })
+    expect(calls).toEqual([{ amountIn: 1000n, sellBalance: true }])
+    expect(
+      events.some(e => e.event === 'quote.balance_unsupported' && e.fields.venue === 'lifi')
+    ).toBe(true)
   })
 })
 

@@ -257,6 +257,8 @@ function runWith(opts: {
   let simulateCalls = 0
   let submitCalls = 0
   let quoteCalls = 0
+  const quotedPlans: LiquidationPlan[] = []
+  const simulatedPlans: LiquidationPlan[] = []
   const chainHead = opts.chainHead ?? 100n
   const backoff = createBackoff({ baseBlocks: 2n, maxBlocks: 64n })
   if (opts.seedBackoffAt !== undefined) backoff.record(LABEL, opts.seedBackoffAt)
@@ -318,7 +320,8 @@ function runWith(opts: {
         }
       ]
     },
-    venues: opts.venues ?? (['0x'] as const),
+    // An exact reading exists only where the on-chain venue is enabled; alone, unless a case says not.
+    venues: opts.venues ?? (opts.exactOut ? (['uniswap-rhc'] as const) : (['0x'] as const)),
     ...(opts.exactOut ? { exactOut: opts.exactOut } : {}),
     ...(opts.maxRouteImpactBps !== undefined ? { maxRouteImpactBps: opts.maxRouteImpactBps } : {})
   }
@@ -340,14 +343,16 @@ function runWith(opts: {
     readLens: opts.outsByBorrower
       ? stubReadLensByBorrower(opts.outsByBorrower)
       : stubReadLens(opts.out === undefined ? lensOut() : opts.out),
-    quoteFor: async (_plan, _out, label) => {
+    quoteFor: async (plan, _out, label) => {
+      quotedPlans.push(plan)
       quoteCalls += 1
       order.push(getAddress(`0x${label.slice(-40)}`))
       const sequenced =
         opts.quoteOutcomes?.[Math.min(quoteCalls - 1, opts.quoteOutcomes.length - 1)]
       return sequenced ?? opts.quoteOutcome ?? defaultOutcome
     },
-    simulate: async () => {
+    simulate: async args => {
+      simulatedPlans.push(args.plan)
       simulateCalls += 1
       const sequenced =
         opts.simulateResults?.[Math.min(simulateCalls - 1, opts.simulateResults.length - 1)]
@@ -374,6 +379,8 @@ function runWith(opts: {
     simulateCalls: () => simulateCalls,
     submitCalls: () => submitCalls,
     quoteCalls: () => quoteCalls,
+    quotedPlans,
+    simulatedPlans,
     order,
     warmed,
     resolved,
@@ -2048,6 +2055,72 @@ describe('runTick — depth, RCF and ramp', () => {
       quoteOutcome: { kind: 'failed', reason: 'no_route' }
     })
     expect(backoff.shouldSkip(LABEL, 101n)).toBe(false)
+  })
+
+  describe('with a fallback HTTP venue beside the on-chain one', () => {
+    const withLifi = ['uniswap-rhc', 'lifi'] as const
+
+    it('still quotes a leg no pool can fill, so the fallback venue is reached', async () => {
+      // spUSDG's shape: no pool at any size. Alone, the on-chain reading answers it without a quote.
+      const alone = await runWith({ exactOut: async () => null })
+      expect(alone.quoteCalls()).toBe(0)
+      expect(alone.events.some(e => e.event === 'quote.skipped_on_depth')).toBe(true)
+      const fallback = await runWith({ exactOut: async () => null, venues: withLifi })
+      expect(fallback.quoteCalls()).toBe(1)
+      expect(fallback.events.some(e => e.event === 'quote.skipped_on_depth')).toBe(false)
+      expect(fallback.counters.submitted).toBe(1)
+      expectCounterIdentities(fallback.counters)
+    })
+
+    it('backs a no_route off as it did before the on-chain venue existed', async () => {
+      const { backoff } = await runWith({
+        exactOut: async (_pair: VenuePair, amountIn: bigint) => amountIn * 2n,
+        quoteOutcome: { kind: 'failed', reason: 'no_route' },
+        venues: withLifi
+      })
+      expect(backoff.shouldSkip(LABEL, 101n)).toBe(true)
+    })
+
+    // Matured, ramp complete, and the slot worth far more than the debt: a cap-bound close-out.
+    const closeOut = () =>
+      lensOut({
+        healthy: true,
+        blockTimestamp: 6000n,
+        collaterals: [slot({ amt: 5000n })]
+      })
+
+    it('re-quotes a close-out the on-chain venue cannot sell as the old seize-exact pass', async () => {
+      const { quotedPlans, simulatedPlans, events, counters } = await runWith({
+        out: closeOut(),
+        seizeCapMarginBps: 30,
+        venues: withLifi,
+        quoteOutcomes: [{ kind: 'failed', reason: 'no_route' }, { kind: 'swap', plan: SWAP_PLAN }]
+      })
+      const first = quotedPlans[0]
+      expect(first?.closeOut).toBe(true)
+      expect(first?.seizeExact).toBeDefined()
+      const second = quotedPlans[1]
+      expect(second?.closeOut).not.toBe(true)
+      expect(second?.repaidUnits).toBe(0n)
+      expect(second?.seizedAssets).toBe(first?.seizeExact?.seizedAssets)
+      // At the cap margin, so below the close-out's own seize.
+      expect(second?.seizedAssets).toBeLessThan(first?.seizedAssets ?? 0n)
+      expect(simulatedPlans[0]).toBe(second)
+      expect(events.some(e => e.event === 'quote.closeout_fallback')).toBe(true)
+      expect(counters.submitted).toBe(1)
+    })
+
+    it('never re-quotes a close-out when the on-chain venue is the only one', async () => {
+      const { quotedPlans, events } = await runWith({
+        out: closeOut(),
+        seizeCapMarginBps: 30,
+        venues: ['uniswap-rhc'],
+        quoteOutcome: { kind: 'failed', reason: 'floor_unmet' }
+      })
+      expect(quotedPlans.some(plan => plan.closeOut === true)).toBe(true)
+      expect(events.some(e => e.event === 'quote.closeout_fallback')).toBe(false)
+      expect(quotedPlans).toHaveLength(1)
+    })
   })
 
   it('backs off normally once RCF strikes have the margin at its maximum, and lets strikes decay', async () => {

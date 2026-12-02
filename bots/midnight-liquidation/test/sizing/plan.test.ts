@@ -154,6 +154,15 @@ describe('plan', () => {
     expect(sized?.impliedRepaidUnits).toBe(1000n * WAD)
     // Sent repay-exact: a rising LIF between sizing and inclusion cannot leave a remainder.
     expect(sized).toMatchObject({ closeOut: true, repaidUnits: 1000n * WAD })
+    // And carries the seize-exact pass sent before close-outs, at the margin, for a fixed-amount venue.
+    const capEff = (1000n * WAD * 9970n) / 10_000n
+    expect(sized?.seizeExact).toMatchObject({
+      seizedAssets: maxSeizeForCap(capEff, ORACLE_PRICE_SCALE, MAX_LIF),
+      repaidUnits: 0n,
+      postMaturityMode: true
+    })
+    expect(sized?.seizeExact?.closeOut).not.toBe(true)
+    expect(resizePlan(sized as LiquidationPlan, 1n).seizeExact).toBeUndefined()
   })
 
   it('resizes a plan to a smaller seize with its repay re-derived', () => {

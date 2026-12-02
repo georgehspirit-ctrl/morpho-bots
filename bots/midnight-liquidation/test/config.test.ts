@@ -480,23 +480,27 @@ describe('loadConfig', () => {
     expect(config.venues.enabled).toEqual(['lifi'])
   })
 
-  it('runs 4663 on the on-chain venue alone unless an unproven venue is opted into', () => {
+  it('puts the on-chain venue first on 4663 and keeps the HTTP venue gates as they were', () => {
+    // The live deployment's env names: no LiFi flag, a Rialto key, no 0x/1inch key.
     const rhc = (extra: Record<string, string | undefined> = {}) =>
       loadConfig(
-        baseEnv({
-          CHAIN_ID: '4663',
-          ENABLE_LIFI: 'true',
-          LIFI_API_KEY: 'k',
-          RIALTO_API_KEY: 'r',
-          ...extra
-        })
+        baseEnv({ CHAIN_ID: '4663', ZEROX_API_KEY: undefined, RIALTO_API_KEY: 'r', ...extra })
       ).venues.enabled
     expect(rhc()).toEqual(['uniswap-rhc'])
-    expect(rhc({ ENABLE_LIFI_ON_RHC: 'true' })).toEqual(['uniswap-rhc', 'lifi'])
+    // LiFi on exactly the old gate, as the fallback behind the pools.
+    expect(rhc({ ENABLE_LIFI: 'true' })).toEqual(['uniswap-rhc', 'lifi'])
+    expect(rhc({ LIFI_API_KEY: 'k' })).toEqual(['uniswap-rhc', 'lifi'])
+    expect(rhc({ ENABLE_LIFI: 'true', ZEROX_API_KEY: 'z', ONEINCH_API_KEY: 'o' })).toEqual([
+      'uniswap-rhc',
+      'lifi',
+      '0x',
+      '1inch'
+    ])
     expect(rhc({ ENABLE_RIALTO: 'true' })).toEqual(['uniswap-rhc', 'rialto'])
     expect(() => rhc({ ENABLE_RIALTO: 'true', RIALTO_API_KEY: undefined })).toThrow(
       /ENABLE_RIALTO=true needs RIALTO_API_KEY/
     )
+    expect(rhc({ ENABLE_UNISWAP_RHC: 'false', ENABLE_LIFI: 'true' })).toEqual(['lifi'])
     expect(() => rhc({ ENABLE_UNISWAP_RHC: 'false' })).toThrow(/No venues enabled/)
   })
 

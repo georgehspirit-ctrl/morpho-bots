@@ -39,13 +39,17 @@ This package is operational code, but it is still intentionally narrow:
   costed position stay bounded by `MAX_PRESELECTED_CANDIDATES_PER_POSITION` (2) attempts per tick; only
   a position with an unknown route cost walks every kept candidate. The best swap-free candidate is
   never truncated away.
-- **Robinhood Chain (4663)** runs on one venue by default, the on-chain `uniswap-rhc` (on unless
+- **Robinhood Chain (4663)** quotes the on-chain `uniswap-rhc` first (on unless
   `ENABLE_UNISWAP_RHC=false`): Uniswap v3 and hookless v4 pools quoted through the quoter contracts,
   each quote its own gas-capped `eth_call`, at most `EXACT_READ_CONCURRENCY` in flight. It is the only
-  venue proven through the Executor's callback there; LiFi needs `ENABLE_LIFI_ON_RHC=true` and Rialto
-  `ENABLE_RIALTO=true` plus its key. The tick ranks a basket's legs on these readings, cached per (leg,
-  size bucket) for `EXACT_QUOTE_TTL_MS` and capped at `EXACT_READS_PER_TICK` eth_calls a tick; a
-  candidate whose reading cannot pay its repay is skipped without a firm quote. A leg its pools cannot
+  venue proven through the Executor's callback there. LiFi, 0x and 1inch keep their usual gates
+  (`ENABLE_LIFI` / `LIFI_API_KEY`, the 0x and 1inch keys) and are the fallback, walked after it; Rialto
+  needs `ENABLE_RIALTO=true` plus its key. The tick ranks a basket's legs on these readings, cached per
+  (leg, size bucket) for `EXACT_QUOTE_TTL_MS` and capped at `EXACT_READS_PER_TICK` eth_calls a tick;
+  with no fallback venue enabled, a candidate whose fresh reading cannot pay its repay is skipped
+  without a firm quote. A post-maturity close-out sells the Executor's live balance, which only
+  `uniswap-rhc` can; when it cannot, the close-out is re-quoted as the fixed seize it was before, for
+  the fallback venues. A leg its pools cannot
   absorb whole within `MAX_ROUTE_IMPACT_BPS` is liquidated in parts: the largest seize that passes
   every gate, again once the pools refill. Execution goes through SwapRouter02 (v3) or the
   UniversalRouter with Permit2 (v4).
@@ -93,7 +97,6 @@ Environment variables:
 | `MARKETS_API_URL`                                         | no       | public                                | Midnight markets endpoint(s) used as the market whitelist (`listed=true`). Accepts a comma-separated list, whose whitelists are unioned per-source (see below). Defaults to the public Morpho markets API; every entry is validated as a URL at startup (fail-loud). ⚠️ Set a list only after an image that supports it is live, and clear it back to one URL before rolling back — older images reject a list.                                                                                                                                                                                                                |
 | `MARKETS_REFRESH_MS`                                      | no       | `60000`                               | How often the whitelist is refreshed. The endpoint is Morpho's own (not rate-limited); last-known-good is served on a transient failure.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `ENABLE_UNISWAP_RHC`                                      | no       | `true` on 4663, `false` elsewhere     | Chain 4663 only (refused elsewhere). The on-chain `uniswap-rhc` venue: real pool depth, used to rank candidates and to execute. |
-| `ENABLE_LIFI_ON_RHC`                                      | no       | `false`                               | On 4663, the only way to enable `lifi` (`ENABLE_LIFI` / `LIFI_API_KEY` are ignored there; 0x and 1inch are off). |
 | `ENABLE_RIALTO`                                           | no       | `false`                               | Enables `rialto`; needs `RIALTO_API_KEY`, which is handed to the client only then. |
 | `EXACT_QUOTE_TTL_MS` / `EXACT_QUOTE_BUCKET_BITS`          | no       | `15000` / `7`                         | Reuse of one exact reading per (leg, size bucket); sizes within ~1/128 share a bucket. |
 | `EXACT_READS_PER_TICK` / `EXACT_READ_CONCURRENCY`         | no       | `48` / `6`                            | eth_calls a tick may spend on exact readings (`0` = unbounded), and quote calls in flight. A candidate the budget did not reach waits a tick (`deferred`), never quoted blind. |

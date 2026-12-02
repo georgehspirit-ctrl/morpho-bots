@@ -781,14 +781,13 @@ export function loadConfig(
   const allowBadDebtOnly = boolEnv(env, 'ALLOW_BAD_DEBT_ONLY', false)
   const enabledVenues: Venue[] = []
   // On-chain Uniswap v3/v4 on Robinhood Chain: quoted through the quoter contracts at the exact size,
-  // so it is the one venue whose output is the pools' real depth — and it needs no key or API. First
-  // in the default order because it costs no rate budget. Its addresses exist on 4663 alone, so
-  // enabling it anywhere else is a configuration error rather than a venue that silently never fills.
-  // On 4663 it is ON by default and the ONLY default venue: it is the one venue proven end to end
-  // through the Executor's callback on this chain (fork suite, lb-fork-liq). The HTTP aggregators
-  // there are not — LiFi's routes have never run inside `onLiquidate`, Rialto has never authenticated —
-  // so each needs its own explicit opt-in on 4663 (`ENABLE_LIFI_ON_RHC`, `ENABLE_RIALTO`); a key or
-  // `ENABLE_LIFI` alone no longer arms them there.
+  // so it is the one venue whose output is the pools' real depth — and it needs no key or API. Its
+  // addresses exist on 4663 alone, so enabling it anywhere else is a configuration error rather than a
+  // venue that silently never fills. On 4663 it is ON by default and always quoted FIRST (the quoting
+  // walk pins it ahead of every HTTP venue): it is the one venue proven end to end through the
+  // Executor's callback on this chain (fork suite, lb-fork-liq). LiFi, 0x and 1inch keep exactly the
+  // gates they had before it existed, on every chain, so a deployment keeps every route it had; on
+  // 4663 they are the fallback for a sale the pools cannot fill.
   const onRhc = chainId === 4663
   if (boolEnv(env, 'ENABLE_UNISWAP_RHC', onRhc)) {
     if (!onRhc) {
@@ -802,14 +801,14 @@ export function loadConfig(
   // selector ranks by actual output. 0x and 1inch follow. LiFi works keyless, so it is enabled by
   // either a present LIFI_API_KEY (which also raises rate limits) or an explicit ENABLE_LIFI opt-in;
   // 0x/1inch have no keyless mode and are gated purely on their key.
-  const enableLifi = onRhc
-    ? boolEnv(env, 'ENABLE_LIFI_ON_RHC', false)
-    : boolEnv(env, 'ENABLE_LIFI', false) || Boolean(env[LIFI_API_KEY_ENV]?.trim())
+  const enableLifi = boolEnv(env, 'ENABLE_LIFI', false) || Boolean(env[LIFI_API_KEY_ENV]?.trim())
   if (enableLifi) enabledVenues.push('lifi')
-  if (!onRhc && env[ZEROX_API_KEY_ENV]?.trim()) enabledVenues.push('0x')
-  if (!onRhc && env[ONEINCH_API_KEY_ENV]?.trim()) enabledVenues.push('1inch')
+  if (env[ZEROX_API_KEY_ENV]?.trim()) enabledVenues.push('0x')
+  if (env[ONEINCH_API_KEY_ENV]?.trim()) enabledVenues.push('1inch')
   // Rialto (the propAMM only quotes Robinhood Chain) needs BOTH an explicit `ENABLE_RIALTO=true` and
   // its key: off by default everywhere, and the key is handed to the client only then (index.ts).
+  // Before, the key alone listed the venue but was never passed to the client, so every Rialto quote
+  // was refused (HTTP 401, lb-fork-liq venue probe): the key alone armed a venue that could not work.
   if (boolEnv(env, 'ENABLE_RIALTO', false)) {
     if (!env[RIALTO_API_KEY_ENV]?.trim()) {
       throw new InvalidConfigError(`ENABLE_RIALTO=true needs ${RIALTO_API_KEY_ENV}`)
@@ -818,7 +817,7 @@ export function loadConfig(
   }
   if (enabledVenues.length === 0 && !allowBadDebtOnly) {
     throw new InvalidConfigError(
-      `No venues enabled (on 4663 leave ENABLE_UNISWAP_RHC on; elsewhere set ENABLE_LIFI=true or ${LIFI_API_KEY_ENV} / ${ZEROX_API_KEY_ENV} / ${ONEINCH_API_KEY_ENV}; Rialto needs ENABLE_RIALTO=true and ${RIALTO_API_KEY_ENV}). Set at least one, or set ALLOW_BAD_DEBT_ONLY=true to run in bad-debt-only mode.`
+      `No venues enabled (on 4663 leave ENABLE_UNISWAP_RHC on; or set ENABLE_LIFI=true or ${LIFI_API_KEY_ENV} / ${ZEROX_API_KEY_ENV} / ${ONEINCH_API_KEY_ENV}; Rialto needs ENABLE_RIALTO=true and ${RIALTO_API_KEY_ENV}). Set at least one, or set ALLOW_BAD_DEBT_ONLY=true to run in bad-debt-only mode.`
     )
   }
   const zeroxBaseUrl = env.ZEROX_BASE_URL?.trim() || undefined

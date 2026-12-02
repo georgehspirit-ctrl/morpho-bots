@@ -133,6 +133,12 @@ export type LiquidationPlan = {
    * swap sells. Absent on every other plan, which is sent seize-exact.
    */
   closeOut?: boolean
+  /**
+   * On a close-out only: the same pass as the seize-exact plan the bot sent before close-outs existed
+   * (the cap-bound seize at `seizeCapMarginBps`). A close-out sells the live balance, which only an
+   * on-chain venue can; when it cannot, this is what a fixed-amount fallback venue is quoted for.
+   */
+  seizeExact?: LiquidationPlan
 }
 
 /**
@@ -404,7 +410,11 @@ const normalModePlan = (input: PlanInput, slot: CollateralSlot, marginBps: numbe
 // clears the dust floor, so the position could never be closed. The exact-debt seize clears it to
 // zero (`maxSeizeForCap` round-trips to the debt itself whenever one collateral wei is worth less than
 // one loan unit); an uptick in the inclusion block reverts that one transaction, which re-plans.
-const postMaturityPlan = (input: PlanInput, slot: CollateralSlot): PlanOutcome => {
+const postMaturityPlan = (
+  input: PlanInput,
+  slot: CollateralSlot,
+  marginBps: number
+): PlanOutcome => {
   const lif = lifAt({
     now: input.blockTimestamp,
     maturity: input.maturity,
@@ -420,10 +430,17 @@ const postMaturityPlan = (input: PlanInput, slot: CollateralSlot): PlanOutcome =
   // of 382 on the fork at maturity+60 s). Repay-exact clears the debt to the unit. The chain derives
   // the seize at inclusion — larger as the LIF rises, smaller if the oracle ticks up — so the swap
   // sells the Executor's whole live balance (quotes.ts sets sellBalance for a close-out), never a
-  // fixed amount that could be short (a revert) or leave collateral behind.
-  return bound.plan
-    ? sized({ ...bound.plan, repaidUnits: effectiveDebt, closeOut: true })
-    : bound
+  // fixed amount that could be short (a revert) or leave collateral behind. Only an on-chain venue can
+  // sell a balance, so the plan carries the seize-exact pass sent before close-outs existed (at the
+  // cap margin) for a pair only a fixed-amount fallback venue can sell.
+  if (!bound.plan) return bound
+  const fallback = capBoundPlan({ slot, cap: effectiveDebt, lif, marginBps, postMaturityMode: true })
+  return sized({
+    ...bound.plan,
+    repaidUnits: effectiveDebt,
+    closeOut: true,
+    ...(fallback.plan ? { seizeExact: fallback.plan } : {})
+  })
 }
 
 /**
@@ -433,13 +450,16 @@ const postMaturityPlan = (input: PlanInput, slot: CollateralSlot): PlanOutcome =
  * the seize), so this is the partial-liquidation primitive: shrink a leg the pools cannot absorb whole
  * down to what their real depth supports.
  */
-export const resizePlan = (chosen: LiquidationPlan, seizedAssets: bigint): LiquidationPlan => ({
-  ...chosen,
-  seizedAssets,
-  repaidUnits: 0n,
-  closeOut: false,
-  impliedRepaidUnits: impliedRepaidUnits(seizedAssets, chosen.oraclePrice, chosen.lif)
-})
+export const resizePlan = (chosen: LiquidationPlan, seizedAssets: bigint): LiquidationPlan => {
+  const { seizeExact: _closeOutFallback, ...rest } = chosen
+  return {
+    ...rest,
+    seizedAssets,
+    repaidUnits: 0n,
+    closeOut: false,
+    impliedRepaidUnits: impliedRepaidUnits(seizedAssets, chosen.oraclePrice, chosen.lif)
+  }
+}
 
 // Expected surplus of a seize-exact plan, in loan units: the seized slot's oracle value minus the
 // repay the contract will ceil-derive. Both terms are already on the plan, so this neither recomputes
@@ -684,7 +704,7 @@ const openModePlans = (
   const matured = input.blockTimestamp > input.maturity
   if (!matured) return [normalModePlan(input, slot, seizeCapMarginBps)]
 
-  const post = postMaturityPlan(input, slot)
+  const post = postMaturityPlan(input, slot, seizeCapMarginBps)
   if (input.healthy) return [post]
   return [normalModePlan(input, slot, seizeCapMarginBps), post]
 }
