@@ -4,7 +4,15 @@ import type { Address, Hex } from 'viem'
 // imports, so an encoder can `import type { Swap }` from here without creating a runtime cycle.
 
 /** A swap venue the operator can route a collateral through. */
-export type Venue = 'uniswap-v3' | '0x' | '1inch' | 'lifi' | 'liquidswap' | 'rialto'
+export type Venue =
+  | 'uniswap-v3'
+  | '0x'
+  | '1inch'
+  | 'lifi'
+  | 'liquidswap'
+  | 'rialto'
+  // On-chain Uniswap v3/v4 on Robinhood Chain, quoted at the exact size through the quoter contracts.
+  | 'uniswap-rhc'
 
 /**
  * `tokenIn` (collateral) decimals — needed ONLY by decimal-denominated venues (LiquidSwap, whose API
@@ -77,6 +85,13 @@ export type Swap = {
    * rather than trust it.
    */
   minOutSource: 'venue' | 'derived'
+  /**
+   * Calls the venue needs BEFORE its swap call, in order: a Permit2 allowance for a router that pulls
+   * through Permit2. Each is an ordinary {@link SwapStep}, so it carries its own approval if any.
+   */
+  preSteps?: SwapStep[]
+  /** Which route a multi-route venue chose (`v3:3000`, `v4:3000/60`, ...). Logging only. */
+  routeLabel?: string
 }
 
 /**

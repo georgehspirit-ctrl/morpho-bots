@@ -7,9 +7,11 @@ import {
   capCandidates,
   maxSeizeForCap,
   plan,
+  planCandidateCap,
   planCandidates,
   planSurplus as planSurplusOf,
-  planWithReason
+  planWithReason,
+  probedCandidateCap
 } from '../../src/sizing/plan'
 
 const MAX_LIF = 1036269430051813471n
@@ -681,5 +683,46 @@ describe('capCandidates', () => {
     capCandidates(ranked, candidate => candidate.swapFree, 4)
     expect(ranked).toHaveLength(6)
     expect(ranked[5]?.id).toBe('free')
+  })
+})
+
+describe('planCandidateCap', () => {
+  it('keeps the pre-basket bound for one and two legs', () => {
+    expect(planCandidateCap(0)).toBe(4)
+    expect(planCandidateCap(1)).toBe(4)
+    expect(planCandidateCap(2)).toBe(4)
+  })
+
+  it('keeps both modes of every leg of a basket', () => {
+    expect(planCandidateCap(3)).toBe(6)
+    expect(planCandidateCap(4)).toBe(8)
+    expect(planCandidateCap(16)).toBe(32)
+    expect(probedCandidateCap(4)).toBe(16)
+  })
+
+  it('never exceeds the protocol ceiling of 16 legs in two modes', () => {
+    expect(planCandidateCap(17)).toBe(32)
+    expect(planCandidateCap(1000)).toBe(32)
+  })
+
+  it('keeps all eight candidates of a matured, unhealthy four-leg basket', () => {
+    const legs = [0, 1, 2, 3].map(index => slot({ index }))
+    const input: PlanInput = {
+      blockTimestamp: 2_000_000n,
+      maturity: 1_000_000n,
+      hasDebt: true,
+      locked: false,
+      healthy: false,
+      debt: 300n * WAD,
+      badDebt: 0n,
+      maxDebt: 290n * WAD,
+      rcfThreshold: 0n,
+      collaterals: legs
+    }
+    const { plans } = planCandidates(input)
+    expect(plans).toHaveLength(8)
+    const kept = capCandidates(plans, p => p.swapFree, planCandidateCap(legs.length))
+    expect(kept).toHaveLength(8)
+    expect(new Set(kept.map(p => [p.collateralIndex, p.postMaturityMode].join(':'))).size).toBe(8)
   })
 })

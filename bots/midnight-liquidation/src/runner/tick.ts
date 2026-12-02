@@ -18,8 +18,7 @@ import { expectedLoanOut } from '../execution/swap-step'
 import {
   capCandidates,
   isBadDebtRealization,
-  MAX_PLAN_CANDIDATES_PER_POSITION,
-  MAX_PROBED_CANDIDATES_PER_POSITION,
+  planCandidateCap,
   planCandidates,
   planSurplus
 } from '../sizing/plan'
@@ -90,10 +89,10 @@ type TickCounters = {
    * share one counter because all are the same verdict — "this position's better alternatives already
    * had their turn" — each distinguished by the `reason` on its `preselect.skipped` line:
    *
-   * - `probe_cap` — beyond {@link MAX_PROBED_CANDIDATES_PER_POSITION} on the GROSS ordering, dropped
+   * - `probe_cap` — beyond twice the position's plan cap on the GROSS ordering, dropped
    *   before its route was even resolved. The one cap applied blind, because it is what bounds the
    *   indicative probe traffic that learning the cost would cost.
-   * - `position_cap` — beyond `MAX_PLAN_CANDIDATES_PER_POSITION` on the FINAL net-of-route-cost
+   * - `position_cap` — beyond `planCandidateCap(activeLegs)` on the FINAL net-of-route-cost
    *   ordering. Sizing used to truncate silently on gross surplus, before route cost could reorder;
    *   it now returns every candidate and the drop is both later and visible.
    * - `fall_through_bound` — the position had already spent
@@ -182,7 +181,11 @@ const LEVEL_BY_REASON: Record<PlanSkipReason, 'debug' | 'info' | 'warn'> = {
   // block — the shape that gave the 31 Jul post-mortem hundreds of identical warnings. Doubly so now
   // that a matured-and-unhealthy slot emits a post-maturity candidate that is EXPECTED to be gated
   // early in its ramp while the normal-mode one proceeds.
-  insufficient_headroom: 'debug'
+  insufficient_headroom: 'debug',
+  // The residue a cap-bound liquidation leaves (BOTS-81). This key was missing, so the first dust
+  // skip called `logger[undefined]` and threw out of the tick — on every block, for as long as the
+  // residue stood, which is exactly the end state of every multi-pass basket liquidation.
+  below_dust_floor: 'info'
 }
 
 /**
@@ -322,7 +325,15 @@ type PreparedRoute = { pair: VenuePair; amountIn: bigint }
  */
 type RouteState =
   | { kind: 'no_route' }
-  | { kind: 'route'; route: PreparedRoute }
+  | {
+      kind: 'route'
+      route: PreparedRoute
+      /**
+       * The real output of the on-chain venue at EXACTLY this seize size, read this tick — `null` when
+       * no pool fills it at all. Absent when no on-chain venue is enabled, or its read failed.
+       */
+      exactOut?: bigint | null
+    }
   | { kind: 'unknown' }
 
 /**
@@ -361,6 +372,23 @@ type TickRouting = {
    * subset. Ordering is irrelevant here — the quoting layer owns the fall-through order.
    */
   venues: readonly Venue[]
+  /**
+   * Real output of an ON-CHAIN venue for exactly `amountIn` of the pair, `null` when no pool fills it.
+   * Set only where such a venue is enabled (`uniswap-rhc` on 4663).
+   *
+   * Exists because the probe curve is the wrong tool for that venue: it is warmed asynchronously, so a
+   * position's first liquidatable tick is always ranked on gross oracle surplus, and it interpolates
+   * between ladder rungs a decade apart. An on-chain quote needs no rate budget, so phase A.5 can
+   * simply read every candidate's real depth at its real size and rank on that in the same tick.
+   */
+  exactOut?: (pair: VenuePair, amountIn: bigint) => Promise<bigint | null>
+  /**
+   * The quoting layer's route-quality bound (`MAX_ROUTE_IMPACT_BPS`). An exact reading further below
+   * the oracle than this is a route the walk will refuse as `bad_route`, so it is costed as zero output
+   * rather than ranked on a score it can never realise — otherwise a large, deep-discount seize could
+   * take a position's fall-through attempts and starve the leg that would actually fill.
+   */
+  maxRouteImpactBps?: number
 }
 
 /**
@@ -455,6 +483,36 @@ const prepareRoutes = async (deps: {
     if (route) pairs.set(venuePairKey(route.pair), route.pair)
   }
 
+  // Real on-chain depth at each candidate's own size, awaited: it is an eth_call, not a rate-limited
+  // API, and it is what lets THIS tick rank a basket's legs by what each would actually net. Read
+  // concurrently; a failed read leaves that candidate on the curve path exactly as before.
+  const exactOut = routing.exactOut
+  if (exactOut) {
+    const withRoute = resolvable.filter(candidate => states.get(candidate)?.kind === 'route')
+    const reads = await Promise.all(
+      withRoute.map(candidate => {
+        const state = states.get(candidate) as Extract<RouteState, { kind: 'route' }>
+        return tryCatch(exactOut(state.route.pair, state.route.amountIn))
+      })
+    )
+    for (const [index, candidate] of withRoute.entries()) {
+      const state = states.get(candidate) as Extract<RouteState, { kind: 'route' }>
+      const read = reads[index]
+      if (!read || read.error) {
+        logger.warn('route.exact_failed', {
+          id: candidate.label,
+          marketId: candidate.pair.id,
+          borrower: candidate.pair.borrower,
+          collateralIndex: candidate.plan.collateralIndex,
+          postMaturityMode: candidate.plan.postMaturityMode,
+          detail: read?.error?.message ?? 'no result'
+        })
+        continue
+      }
+      states.set(candidate, { ...state, exactOut: read.data })
+    }
+  }
+
   for (const pair of pairs.values()) {
     // Invoked INSIDE the thunk so a synchronous throw from `warmRoute` becomes a caught rejection
     // rather than escaping this loop and aborting the tick.
@@ -479,6 +537,8 @@ type CostedCandidate = SizedCandidate & {
   routeCostUsd: bigint | null
   /** The leading venue's cost against the oracle. Reported for forensics; the USD figure is scored. */
   routeCostBps: number | null
+  /** The loan-token output the cost was taken from, `null` when uncosted. Forensics only. */
+  routeOut: bigint | null
 }
 
 /**
@@ -505,21 +565,44 @@ const costRoutes = (deps: {
   usdValueOf: (loanToken: Address, loanUnits: bigint) => bigint | null
 }): CostedCandidate[] =>
   deps.sized.map(candidate => {
-    const uncosted = { ...candidate, routeCostUsd: null, routeCostBps: null }
+    const uncosted = { ...candidate, routeCostUsd: null, routeCostBps: null, routeOut: null }
     const state = deps.states.get(candidate) ?? { kind: 'unknown' as const }
-    if (state.kind === 'no_route') return { ...candidate, routeCostUsd: 0n, routeCostBps: 0 }
+    if (state.kind === 'no_route') {
+      return { ...candidate, routeCostUsd: 0n, routeCostBps: 0, routeOut: null }
+    }
     if (state.kind === 'unknown') return uncosted
 
     const reference = expectedLoanOut(candidate.plan)
     const estimates = deps.routing.routeCost(state.route.pair, state.route.amountIn, reference)
-    if (!curveIsTrusted(estimates, deps.routing.venues)) return uncosted
-    const best = estimates[0]
-    if (!best || best.costBps === null) return uncosted
-    const shortfall = reference > best.estimatedOut ? reference - best.estimatedOut : 0n
+    const trusted = curveIsTrusted(estimates, deps.routing.venues)
+    const best = trusted ? estimates[0] : undefined
+    const curveOut = best && best.costBps !== null ? best.estimatedOut : null
+
+    // A real on-chain reading at this exact size is a floor on what the walk can realise: the on-chain
+    // venue is always tried, and a trusted curve can only add a better venue on top. `null` from the
+    // read means no pool fills ANY of it — costed as zero output, not as unknown, so a leg the chain
+    // cannot sell ranks last instead of failing its whole position open to gross ordering.
+    let out: bigint | null
+    if (state.exactOut !== undefined) {
+      let exact = state.exactOut ?? 0n
+      const impact = deps.routing.maxRouteImpactBps
+      if (impact !== undefined && exact * 10_000n < reference * BigInt(10_000 - impact)) exact = 0n
+      out = curveOut !== null && curveOut > exact ? curveOut : exact
+    } else {
+      out = curveOut
+    }
+    if (out === null) return uncosted
+    const shortfall = reference > out ? reference - out : 0n
+    const fromCurve = best !== undefined && best.costBps !== null && out === curveOut
     return {
       ...candidate,
       routeCostUsd: deps.usdValueOf(candidate.out.market.loanToken, shortfall),
-      routeCostBps: best.costBps
+      routeCostBps: fromCurve
+        ? (best.costBps as number)
+        : reference > 0n
+          ? Number((shortfall * 10_000n) / reference)
+          : 0,
+      routeOut: out
     }
   })
 
@@ -528,15 +611,15 @@ const costRoutes = (deps: {
  * ordering for the survivors and reporting what it dropped.
  *
  * Applied twice per tick, at two different limits, and the order of operations is the point. The final
- * {@link MAX_PLAN_CANDIDATES_PER_POSITION} cap must run over the NET ordering: capping on gross surplus
- * — as sizing did — can discard the candidate that wins once route cost is charged, and nothing
- * downstream can recover it. The earlier {@link MAX_PROBED_CANDIDATES_PER_POSITION} cap has to run on
- * gross, because it is what bounds learning the cost at all; it is looser precisely so the net ordering
- * still has room to reorder into the final cap.
+ * plan cap ({@link planCandidateCap}) must run over the NET ordering: capping on gross surplus — as
+ * sizing did — can discard the candidate that wins once route cost is charged, and nothing downstream
+ * can recover it. The earlier probe cap (twice the plan cap) has to run on gross, because it is what
+ * bounds learning the cost at all; it is looser precisely so the net ordering still has room to reorder
+ * into the final cap. Both are PER POSITION, sized off that position's own activated legs.
  */
-const capPerPosition = <T extends { label: string; plan: LiquidationPlan }>(
+const capPerPosition = <T extends { label: string; plan: LiquidationPlan; out: LensOut }>(
   ranked: readonly T[],
-  limit: number
+  limitFor: (activeLegs: number) => number
 ): { kept: T[]; dropped: T[] } => {
   const byLabel = new Map<string, T[]>()
   for (const candidate of ranked) {
@@ -546,6 +629,8 @@ const capPerPosition = <T extends { label: string; plan: LiquidationPlan }>(
   }
   const keep = new Set<T>()
   for (const group of byLabel.values()) {
+    // Every candidate of a position carries the same lens reading, so any one of them sizes it.
+    const limit = limitFor(group[0]?.out.collaterals.length ?? 0)
     for (const candidate of capCandidates(group, entry => entry.plan.swapFree, limit)) {
       keep.add(candidate)
     }
@@ -653,8 +738,14 @@ export async function runTick(deps: {
    * rather than on the oracle alone. Every part of it fails open — see {@link prepareRoutes}.
    */
   routing: TickRouting
+  /**
+   * Candidates kept per position, from its activated-leg count. Defaults to {@link planCandidateCap};
+   * injectable so the truncation mechanics stay testable below the protocol's 16-leg ceiling.
+   */
+  planCap?: (activeLegs: number) => number
   logger: Logger
 }): Promise<TickCounters> {
+  const planCap = deps.planCap ?? planCandidateCap
   const {
     discover,
     chainHead,
@@ -768,13 +859,14 @@ export async function runTick(deps: {
   // final cap so the net ordering below still has a superset to reorder within.
   const { kept: probeable, dropped: overProbeBound } = capPerPosition(
     sized,
-    MAX_PROBED_CANDIDATES_PER_POSITION
+    legs => 2 * planCap(legs)
   )
   skipPreselected(overProbeBound, 'probe_cap')
 
   // 5. Phase A.5 — the async step between sizing and the expensive work: resolve each candidate's
   // route and start warming the (deduplicated) probe curves for those pairs only. The warm is NOT
-  // awaited; this tick reads whatever the cache already holds (see {@link prepareRoutes}).
+  // awaited; this tick reads whatever the cache already holds (see {@link prepareRoutes}). An on-chain
+  // venue's exact reading at each candidate's size IS awaited — it costs an eth_call, not rate budget.
   const states = await prepareRoutes({
     sized: probeable,
     routing,
@@ -789,7 +881,7 @@ export async function runTick(deps: {
   const scored = rankByNetUsdSurplus(
     scoreNetOfRouteCost(costRoutes({ sized: probeable, states, routing, usdValueOf }))
   )
-  const { kept, dropped } = capPerPosition(scored, MAX_PLAN_CANDIDATES_PER_POSITION)
+  const { kept, dropped } = capPerPosition(scored, planCap)
   skipPreselected(dropped, 'position_cap')
 
   // A position's best swap-free candidate is exempt from the fall-through bound below, however late it
@@ -885,6 +977,7 @@ export async function runTick(deps: {
         surplusUsd: surplusUsd === null ? null : formatUnits(surplusUsd, USD_PRICE_SCALE_DECIMALS),
         // The two terms the ordering compared, so a rank can be re-derived from the log line alone.
         routeCostBps: candidate.routeCostBps,
+        routeOut: candidate.routeOut,
         netUsd:
           candidate.netUsd === null ? null : formatUnits(candidate.netUsd, USD_PRICE_SCALE_DECIMALS)
       })

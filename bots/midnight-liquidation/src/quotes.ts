@@ -1,5 +1,6 @@
 import type { Logger } from '@repo/bot-kit'
 import type {
+  LocalVenues,
   QuoteOutcome,
   RateLimitedClient,
   Unwrapper,
@@ -54,6 +55,8 @@ export function composeQuoting(deps: {
   maxRouteImpactBps: number
   unwrappers: readonly Unwrapper[]
   excludeCollaterals: readonly Address[]
+  /** On-chain venues built over the bot's own client (`uniswap-rhc` on 4663). */
+  local?: LocalVenues
   logger: Logger
 }): {
   quoteFor: (plan: LiquidationPlan, out: LensOut, label: string) => Promise<QuoteOutcome>

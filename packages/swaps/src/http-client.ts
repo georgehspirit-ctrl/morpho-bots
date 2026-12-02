@@ -33,6 +33,8 @@ const VENUE_AUTH: Record<HttpVenue, (key: string | undefined) => Record<string, 
   // Rialto propAMM (Robinhood Chain) — bearer token, same shape as 1inch. Unlike LiFi this is not
   // optional: the API rejects an unauthenticated quote outright.
   rialto: key => ({ Authorization: `Bearer ${key ?? ''}` }),
+  // On-chain (RHC quoter contracts over the bot's RPC); never reaches this client.
+  'uniswap-rhc': () => ({}),
   // Pendle's hosted SDK is keyless — no auth header.
   pendle: () => ({})
 }

@@ -232,6 +232,12 @@ function runWith(opts: {
   spy?: ReturnType<typeof spyLogger>
   /** Replaces the stub `submit` — used to broadcast through a real pending queue. */
   submitWith?: (args: { label: string }) => Promise<SubmitOutcome>
+  /** Overrides the per-position candidate cap, to exercise truncation below the protocol ceiling. */
+  planCap?: (activeLegs: number) => number
+  /** Models the on-chain venue's exact reading, keyed by the collateral token sold. */
+  exactOut?: (pair: VenuePair, amountIn: bigint) => Promise<bigint | null>
+  /** Absolute surplus floor passed to sizing (BOTS-81). */
+  minSurplusUnits?: bigint
 }) {
   const { logger, events } = opts.spy ?? spyLogger()
   const order: Address[] = []
@@ -299,9 +305,12 @@ function runWith(opts: {
         }
       ]
     },
-    venues: opts.venues ?? (['0x'] as const)
+    venues: opts.venues ?? (['0x'] as const),
+    ...(opts.exactOut ? { exactOut: opts.exactOut } : {})
   }
   const result = runTick({
+    planCap: opts.planCap,
+    minSurplusUnits: opts.minSurplusUnits ?? 0n,
     discover: async () => {
       if (opts.discoverError) throw opts.discoverError
       return candidates(...(opts.borrowers ?? [BORROWER]))
@@ -1089,6 +1098,17 @@ describe('runTick', () => {
       expect(skipped?.fields).toMatchObject({ reason: 'writeoff_below_max_debt' })
       expectCounterIdentities(counters)
     })
+
+    it('logs a below_dust_floor skip and finishes the tick', async () => {
+      // The residue a cap-bound pass leaves. `LEVEL_BY_REASON` had no entry for it, so the skip
+      // called `logger[undefined]` and threw out of the tick on every block the residue stood.
+      const { counters, events } = await runWith({ minSurplusUnits: 10n ** 30n })
+      expect(counters).toMatchObject({ liquidatable: 1, planSkipped: 1, planned: 0, submitted: 0 })
+      const skipped = events.find(e => e.event === 'plan.skipped')
+      expect(skipped).toMatchObject({ level: 'info', fields: { reason: 'below_dust_floor' } })
+      expect(events.find(e => e.event === 'tick.end')?.fields).toMatchObject({ complete: true })
+      expectCounterIdentities(counters)
+    })
   })
 
   describe('profitability gate', () => {
@@ -1416,6 +1436,14 @@ describe('runTick', () => {
     // of 100 on a reference of 1100, and the loan-token slot's 1.006036 maxLif is a surplus of 6.
     const lifFor = (surplus: number) => WAD_ONE + BigInt(surplus) * 10n ** 15n
 
+    /** Oracle value, in loan units, of selling `amountIn` of the pair's collateral in `out`. */
+    const oracleValueOf = (out: LensOut, pair: VenuePair, amountIn: bigint): bigint => {
+      const held = out.collaterals.find(
+        c => out.market.collateralParams[c.index]?.token === pair.collateral
+      )
+      return held ? (amountIn * held.price) / 10n ** 36n : 0n
+    }
+
     /**
      * A position with one activated slot per requested gross surplus, each selling its own collateral
      * token, optionally plus the market's own loan-token slot at index 0 — the swap-free alternative,
@@ -1490,15 +1518,64 @@ describe('runTick', () => {
       // sizing used to do — would have discarded the winner before it was ever compared.
       const out = multiSlot({ surpluses: [100, 80, 60, 40, 20] })
       const priced = SWAP_TOKENS.map((token, i) => [token, i < 4 ? 1000 : 0] as [Address, number])
-      const { counters, events } = await runWith({ out, routeCostBps: costs(...priced) })
+      // The pre-basket flat cap of four, injected: the default scales with the legs and would keep
+      // all five, so the truncation mechanics are pinned at the cap they were written against.
+      const planCap = () => 4
+      const { counters, events } = await runWith({ out, routeCostBps: costs(...priced), planCap })
       expect(builtIndexes(events)).toEqual([5])
       expect(preselectSkips(events)).toEqual([[4, 'position_cap']])
       expect(counters).toMatchObject({ candidates: 5, preselectSkipped: 1, submitted: 1 })
       expectCounterIdentities(counters)
 
-      const gross = await runWith({ out })
+      const gross = await runWith({ out, planCap })
       expect(builtIndexes(gross.events)).toEqual([1])
       expect(preselectSkips(gross.events)).toEqual([[5, 'position_cap']])
+    })
+
+    it('keeps every candidate of a five-leg position under the default cap', async () => {
+      // Two per leg: the same five candidates the flat cap of four truncated are all kept now.
+      const out = multiSlot({ surpluses: [100, 80, 60, 40, 20] })
+      const priced = SWAP_TOKENS.map((token, i) => [token, i < 4 ? 1000 : 0] as [Address, number])
+      const { counters, events } = await runWith({ out, routeCostBps: costs(...priced) })
+      expect(builtIndexes(events)).toEqual([5])
+      expect(preselectSkips(events)).toEqual([])
+      expect(counters).toMatchObject({ candidates: 5, preselectSkipped: 0, submitted: 1 })
+      expectCounterIdentities(counters)
+    })
+
+    it('ranks on the on-chain venue reading in the first tick, with the curve still cold', async () => {
+      // Gross says slot 1 (100) over slot 2 (80). The pools say slot 1's token sells 20% under the
+      // oracle and slot 2's 1% under, so on real proceeds slot 2 wins — and with no probe curve at all.
+      const out = multiSlot({ surpluses: [100, 80] })
+      const haircut = new Map<Address, bigint>([
+        [SWAP_TOKENS[0]!, 2000n],
+        [SWAP_TOKENS[1]!, 100n]
+      ])
+      const exactOut = async (pair: VenuePair, amountIn: bigint) => {
+        const value = oracleValueOf(out, pair, amountIn)
+        return value - (value * (haircut.get(pair.collateral) ?? 0n)) / 10_000n
+      }
+      const { events } = await runWith({ out, exactOut })
+      expect(builtIndexes(events)).toEqual([2])
+      const built = events.find(e => e.event === 'plan.built')?.fields
+      // ~100 bps; the fixture's units are small enough that flooring shows.
+      expect(built?.routeCostBps).toBeGreaterThan(50)
+      expect(built?.routeCostBps).toBeLessThan(150)
+      expect(typeof built?.routeOut).toBe('bigint')
+
+      const cold = await runWith({ out })
+      expect(builtIndexes(cold.events)).toEqual([1])
+    })
+
+    it('costs a leg no pool can fill as zero output, not as unknown', async () => {
+      // `null` from the chain is "nothing fills it": that leg ranks last, and the position stays
+      // costed rather than failing open to gross ordering.
+      const out = multiSlot({ surpluses: [100, 80] })
+      const exactOut = async (pair: VenuePair, amountIn: bigint) =>
+        pair.collateral === SWAP_TOKENS[0] ? null : oracleValueOf(out, pair, amountIn)
+      const { events } = await runWith({ out, exactOut })
+      expect(builtIndexes(events)).toEqual([2])
+      expect(events.find(e => e.event === 'plan.built')?.fields).toMatchObject({ routeCostBps: 0 })
     })
 
     it('never lets the cap discard the best swap-free candidate', async () => {
@@ -1509,7 +1586,9 @@ describe('runTick', () => {
       const { counters, events } = await runWith({
         out,
         routeCostBps: costs(...free),
-        quoteOutcome: { kind: 'failed', reason: 'no_route' }
+        quoteOutcome: { kind: 'failed', reason: 'no_route' },
+        // The pre-basket flat cap; the default would keep all five.
+        planCap: () => 4
       })
       // The 40-gross slot is the one the cap gives up for it; index 0 is never a `position_cap` drop.
       expect(preselectSkips(events)).toContainEqual([4, 'position_cap'])
@@ -1758,7 +1837,9 @@ describe('runTick', () => {
       })
       const { counters, warmed, events } = await runWith({
         out,
-        quoteOutcome: { kind: 'failed', reason: 'no_route' }
+        quoteOutcome: { kind: 'failed', reason: 'no_route' },
+        // The pre-basket flat cap (probe bound eight); the default scales with the nine legs.
+        planCap: () => 4
       })
 
       // Seven swap pairs: the eighth slot in the bound is the reserved swap-free candidate, which needs

@@ -31,15 +31,31 @@ import { priceOneInch, quoteOneInch } from './venues/oneinch'
 import { quoteUniswapV3 } from './venues/uniswap-v3'
 import { priceZerox, quoteZerox } from './venues/zerox'
 
+/**
+ * A venue quoted on chain rather than over HTTP, so it needs a chain client the HTTP layer does not
+ * hold. Built by the bot (it owns the client) and handed to {@link composeMultiVenueQuoting}.
+ */
+export type LocalVenue = { quote: (params: QuoteParameters) => Promise<Swap> }
+export type LocalVenues = Partial<Record<'uniswap-rhc', LocalVenue>>
+
+/** A firm-quote dispatch entry: a routing-file entry, or a venue whose adapter lives on chain. */
+export type VenueEntry = SwapConfigEntry | { venue: 'uniswap-rhc' }
+
 // Dispatches one firm quote to the configured venue's adapter. Uniswap is local; aggregators hit the
 // API. `async` so a SYNCHRONOUS throw from the local Uniswap arm (e.g. calldata encoding) becomes a
 // rejection caught by the caller's tryCatch — not an escape that aborts the whole tick.
 export async function quoteByVenue(
   client: RateLimitedClient,
-  entry: SwapConfigEntry,
-  params: QuoteParameters
+  entry: VenueEntry,
+  params: QuoteParameters,
+  local: LocalVenues = {}
 ): Promise<Swap> {
   switch (entry.venue) {
+    case 'uniswap-rhc': {
+      const venue = local['uniswap-rhc']
+      if (!venue) throw new QuoteError('api_error', 'uniswap-rhc is enabled but was not built')
+      return venue.quote(params)
+    }
     case 'uniswap-v3':
       return quoteUniswapV3(entry, params)
     case '0x':
@@ -77,6 +93,10 @@ export async function priceByVenue(
       return priceRialto(client, { baseUrl: baseUrls.rialto }, params)
     case 'uniswap-v3':
       throw new QuoteError('api_error', 'uniswap-v3 does not support indicative probing')
+    case 'uniswap-rhc':
+      // Costed on chain at the exact seize size by the bot's tick instead of off a probe ladder; the
+      // bot keeps it out of the selector, so reaching this is a wiring error, reported as one.
+      throw new QuoteError('api_error', 'uniswap-rhc is costed on chain, not probed')
     default:
       return assertNever(venue)
   }
@@ -321,7 +341,9 @@ async function firmQuoteVenue(args: {
   httpClient: RateLimitedClient
   chainId: number
   executor: Address
-  venueEntry: () => SwapConfigEntry
+  venueEntry: () => VenueEntry
+  /** On-chain venues, for entries the HTTP client cannot serve. */
+  local?: LocalVenues
   tokenIn: Address
   amountIn: bigint
   steps: SwapStep[]
@@ -363,7 +385,7 @@ async function firmQuoteVenue(args: {
   })
 
   const quote = async (params: QuoteParameters) =>
-    tryCatch((async () => quoteByVenue(httpClient, venueEntry(), params))())
+    tryCatch((async () => quoteByVenue(httpClient, venueEntry(), params, args.local))())
 
   const first = await quote(paramsFor(args.predictedAmountOut ?? referenceAmountOut))
   if (first.error || !first.data) {
@@ -422,7 +444,8 @@ async function firmQuoteVenue(args: {
     kind: 'swap',
     swap,
     plan: {
-      steps: [...steps, toStep(swap, tokenIn, loanToken)],
+      // A venue's own pre-calls (a Permit2 allowance) run after any unwraps and before its swap.
+      steps: [...steps, ...(swap.preSteps ?? []), toStep(swap, tokenIn, loanToken)],
       expectedAmountOut: swap.expectedAmountOut,
       amountOutMinimum: swap.amountOutMinimum
     }
@@ -613,6 +636,8 @@ export function composeMultiVenueQuoting(deps: {
     amountIn: bigint,
     referenceAmountOut?: bigint
   ) => readonly VenueCostEstimate[]
+  /** On-chain venues the bot built over its own client (`uniswap-rhc`). */
+  local?: LocalVenues
   logger: QuoteLogger
 }): { quoteFor: (request: QuoteRequest) => Promise<QuoteOutcome> } {
   const {
@@ -626,13 +651,16 @@ export function composeMultiVenueQuoting(deps: {
     swapFreeWithoutVenues = false,
     refresh,
     select,
+    local = {},
     logger
   } = deps
 
   // Synthesize the venue's firm-quote entry from the global slippage + optional host override — the
   // per-collateral config file (and its Uniswap arm) is gone in this mode.
-  function entryFor(venue: Venue): SwapConfigEntry {
+  function entryFor(venue: Venue): VenueEntry {
     switch (venue) {
+      case 'uniswap-rhc':
+        return { venue: 'uniswap-rhc' }
       case '0x':
         return { venue: '0x', baseUrl: baseUrls['0x'] }
       case '1inch':
@@ -758,6 +786,7 @@ export function composeMultiVenueQuoting(deps: {
           chainId,
           executor,
           venueEntry: () => entryFor(venue),
+          local,
           tokenIn: resolution.token,
           amountIn: resolution.amountIn,
           steps: resolution.steps,
@@ -816,6 +845,7 @@ export function composeMultiVenueQuoting(deps: {
           // oracle, beside the same figure off the quote the venue actually returned. Both are QUOTED
           // costs — neither is realized on-chain execution, and reading them as such is the error the
           // pair exists to make visible.
+          route: outcome.swap.routeLabel ?? null,
           curveCostBps: estimates.get(venue)?.costBpsRaw ?? null,
           // Cache age of the curve those bps came off, so a fidelity reading can be attributed to
           // staleness rather than to the interpolation, and a fail-open is visible as `null`.

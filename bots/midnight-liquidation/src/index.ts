@@ -1,4 +1,4 @@
-import type { SwapPlan, Venue } from '@repo/swaps'
+import type { SwapPlan, Venue, VenuePair } from '@repo/swaps'
 import type { Address, Hex } from 'viem'
 
 import {
@@ -22,12 +22,13 @@ import {
   createErc4626Unwrapper,
   createPendlePtUnwrapper,
   createRateLimitedClient,
+  createRhcUniswapVenue,
   createVenueSelector,
   PENDLE_CHAIN_IDS,
   priceByVenue
 } from '@repo/swaps'
 import { delay, ensureError, tryCatch } from '@repo/utils'
-import { erc20Abi } from 'viem'
+import { createPublicClient, erc20Abi, http } from 'viem'
 import { getBlockNumber, readContract } from 'viem/actions'
 
 import type { BorrowerCandidate } from './discovery/borrowers'
@@ -111,6 +112,10 @@ async function main() {
   if (process.env.ZEROX_API_KEY) apiKeys['0x'] = process.env.ZEROX_API_KEY
   if (process.env.ONEINCH_API_KEY) apiKeys['1inch'] = process.env.ONEINCH_API_KEY
   if (process.env.LIFI_API_KEY) apiKeys.lifi = process.env.LIFI_API_KEY
+  // `RIALTO_API_KEY` ENABLED the venue in config.ts but was never handed to the HTTP client, so every
+  // Rialto request went out as `Authorization: Bearer ` and was refused: an enabled venue that could
+  // never quote.
+  if (process.env.RIALTO_API_KEY) apiKeys.rialto = process.env.RIALTO_API_KEY
   const venues = config.venues.enabled
   if (venues.length === 0) {
     logger.warn('quoting.no_routes', {
@@ -125,6 +130,7 @@ async function main() {
   if (config.venues.zeroxBaseUrl) baseUrls['0x'] = config.venues.zeroxBaseUrl
   if (config.venues.oneinchBaseUrl) baseUrls['1inch'] = config.venues.oneinchBaseUrl
   if (config.venues.lifiBaseUrl) baseUrls.lifi = config.venues.lifiBaseUrl
+  if (config.venues.rialtoBaseUrl) baseUrls.rialto = config.venues.rialtoBaseUrl
 
   // Two rate-limited HTTP clients, each with its own per-venue token buckets: one for time-sensitive
   // FIRM quotes, and a separate, slower one for BACKGROUND probes — so a probe burst can never queue
@@ -193,8 +199,18 @@ async function main() {
   // 8-decimal $80k collateral as on an 18-decimal $1 one — `usdPriceOf` comes straight off the price
   // snapshot, so denominating the ladder costs no chain read and cannot leave a pair cold on an RPC
   // blip (it degrades to the whole-token ladder).
+  // The on-chain RHC venue reads real depth at the exact seize size in the tick itself (see
+  // `TickRouting.exactOut`), so it never joins the probe ladder: the selector ranks HTTP venues only.
+  // A plain client over the same RPC rather than the deployless lens client: the quotes are ordinary
+  // eth_calls, and the deployless transport's batching should not have to adjudicate them.
+  const rhcUniswap = venues.includes('uniswap-rhc')
+    ? createRhcUniswapVenue({
+        client: createPublicClient({ chain: config.chain, transport: http(config.rpcUrl) }),
+        chainId: config.chainId
+      })
+    : null
   const venueSelector = createVenueSelector({
-    venues,
+    venues: venues.filter(venue => venue !== 'uniswap-rhc'),
     chainId: config.chainId,
     ladderSizes: config.probe.ladderSizes,
     getDecimals: token =>
@@ -231,6 +247,7 @@ async function main() {
     maxRouteImpactBps: config.quoting.maxRouteImpactBps,
     unwrappers,
     excludeCollaterals: config.venues.excludeCollaterals,
+    local: rhcUniswap ? { 'uniswap-rhc': rhcUniswap } : {},
     logger
   })
   const backoff = createBackoff({
@@ -476,7 +493,15 @@ async function main() {
         resolveRoute,
         warmRoute: venueSelector.refresh,
         routeCost: venueSelector.select,
-        venues
+        venues,
+        ...(rhcUniswap
+          ? {
+              maxRouteImpactBps: config.quoting.maxRouteImpactBps,
+              exactOut: async (pair: VenuePair, amountIn: bigint) =>
+                (await rhcUniswap.bestRoute(pair.collateral, pair.loan, amountIn))?.amountOut ??
+                null
+            }
+          : {})
       },
       logger
     })

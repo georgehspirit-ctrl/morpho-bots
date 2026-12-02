@@ -4,39 +4,55 @@ import { min, mulDivDown, mulDivUp } from './math'
 import { isRcfExempt, maxRepaidNormalMode } from './rcf'
 
 /**
- * Ceiling on the candidates a caller keeps per position. The tick spends one quote plus one simulation
- * per candidate it tries, so an unbounded list would let a single pathological position exhaust the
- * venue rate budget for every other position in the tick.
+ * Floor of the per-position candidate cap: what the bot kept before baskets (two collaterals in two
+ * modes), so a one- or two-leg position is bounded exactly as it always was.
+ */
+export const MIN_PLAN_CANDIDATES_PER_POSITION = 4
+
+/**
+ * Ceiling of the per-position candidate cap: Midnight's `MAX_COLLATERALS_PER_BORROWER` (16) activated
+ * slots, each sizeable in up to two modes. No real position can produce more, so this is a backstop
+ * against a malformed lens row, not a limit a real basket reaches.
+ */
+export const MAX_PLAN_CANDIDATES_PER_POSITION = 32
+
+/**
+ * How many candidates a caller keeps for ONE position: two per activated leg (one per open mode),
+ * clamped to [{@link MIN_PLAN_CANDIDATES_PER_POSITION}, {@link MAX_PLAN_CANDIDATES_PER_POSITION}].
  *
- * **This is a real limit, not just a backstop, and the bot does NOT currently support the protocol's
- * full collateral range.** Midnight allows `MAX_COLLATERALS_PER_BORROWER` (16) activated slots per
- * borrower (midnight-contracts.txt:863), each sizeable in up to two modes — so a maximally diversified
- * position has 32 candidates and this keeps 4. Today's listed markets carry at most two collaterals,
- * which at two open modes is exactly 4, so nothing is dropped in practice; **a third listed collateral
- * would start silently truncating.** Raise this (and re-check the rate budget) before such a market
- * ships, or accept that only the top-ranked few are ever attempted.
+ * It was a flat 4, which silently truncated any position with a third leg: a four-asset basket has
+ * eight candidates and kept half, so a leg the net ordering would have chosen could be dropped before
+ * it was ever priced. Scaling with the legs means a position's alternatives are never cut, while one
+ * pathological row still cannot exceed the protocol's own bound.
+ *
+ * What it bounds: phase B spends one quote plus one simulation per candidate it actually tries. For a
+ * position whose route costs are known that is held to `MAX_PRESELECTED_CANDIDATES_PER_POSITION`
+ * attempts whatever this returns; only a position with an unknown cost walks every kept candidate.
  *
  * {@link planCandidates} deliberately does NOT apply it: truncating on the gross, oracle-only surplus
  * it ranks by can discard a candidate that wins once route cost is charged, and that decision is
  * irreversible downstream. The caller applies {@link capCandidates} to its own final ordering instead.
  */
-export const MAX_PLAN_CANDIDATES_PER_POSITION = 4
+export const planCandidateCap = (activeLegs: number): number =>
+  Math.min(
+    MAX_PLAN_CANDIDATES_PER_POSITION,
+    Math.max(MIN_PLAN_CANDIDATES_PER_POSITION, 2 * activeLegs)
+  )
 
 /**
- * Ceiling on the candidates per position whose route is resolved and probed, applied to the GROSS
+ * Ceiling on the candidates per position whose route is resolved and costed, applied to the GROSS
  * ordering before any cost is known.
  *
- * A separate, looser bound than {@link MAX_PLAN_CANDIDATES_PER_POSITION} because it bounds a different
- * cost: probe traffic, not quotes. Resolving a route costs a chain read and registers a pair, and each
- * distinct pair then costs a full indicative sweep (one call per ladder rung per venue) — so an
- * unbounded list would let one 16-slot position issue hundreds of indicative calls on a ~1 rps client.
+ * Looser than {@link planCandidateCap} because it bounds a different cost: route resolution and
+ * probing, not quotes. Pairs are deduplicated per collateral token, so a basket registers at most one
+ * pair per leg however many candidates it has.
  *
  * Twice the plan cap, because the point of costing above the cap is that route cost may REORDER
- * candidates: the priced set has to be a strict superset of what the cap keeps, or the reorder has
- * nothing to work with. Candidates past this bound are dropped rather than left uncosted, since an
- * uncosted candidate fails its whole position open to gross ordering (see `scoreNetOfRouteCost`).
+ * candidates: the priced set has to be a superset of what the cap keeps, or the reorder has nothing to
+ * work with. Candidates past this bound are dropped rather than left uncosted, since an uncosted
+ * candidate fails its whole position open to gross ordering (see `scoreNetOfRouteCost`).
  */
-export const MAX_PROBED_CANDIDATES_PER_POSITION = 2 * MAX_PLAN_CANDIDATES_PER_POSITION
+export const probedCandidateCap = (activeLegs: number): number => 2 * planCandidateCap(activeLegs)
 
 /**
  * One activated collateral slot, as sizing sees it. `index` is the MARKET-level index into
@@ -531,7 +547,7 @@ export const planWithReason = (input: PlanInput, options: PlanOptions = {}): Pla
  *
  * **The list is UNCAPPED**, because this ordering is not the one to truncate on: route cost is
  * frequently the deciding term rather than a tiebreaker, so a caller that can price it must re-rank
- * before applying {@link MAX_PLAN_CANDIDATES_PER_POSITION} through {@link capCandidates}. The bound on
+ * before applying {@link planCandidateCap} through {@link capCandidates}. The bound on
  * a position's candidate count is the protocol's `MAX_COLLATERALS_PER_BORROWER` times two modes.
  *
  * A matured-and-unhealthy slot contributes **two** entries, one per open on-chain gate — see

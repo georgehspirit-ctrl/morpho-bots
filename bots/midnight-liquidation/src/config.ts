@@ -749,6 +749,18 @@ export function loadConfig(
   // half-armed (a rotated/forgotten key must not quietly disable liquidations).
   const allowBadDebtOnly = boolEnv(env, 'ALLOW_BAD_DEBT_ONLY', false)
   const enabledVenues: Venue[] = []
+  // On-chain Uniswap v3/v4 on Robinhood Chain: quoted through the quoter contracts at the exact size,
+  // so it is the one venue whose output is the pools' real depth — and it needs no key or API. First
+  // in the default order because it costs no rate budget. Its addresses exist on 4663 alone, so
+  // enabling it anywhere else is a configuration error rather than a venue that silently never fills.
+  if (boolEnv(env, 'ENABLE_UNISWAP_RHC', false)) {
+    if (chainId !== 4663) {
+      throw new InvalidConfigError(
+        `ENABLE_UNISWAP_RHC is for Robinhood Chain (4663) only; CHAIN_ID is ${chainId}`
+      )
+    }
+    enabledVenues.push('uniswap-rhc')
+  }
   // LiFi first: broadest aggregator coverage, so it is the default cold-cache order before the probe
   // selector ranks by actual output. 0x and 1inch follow. LiFi works keyless, so it is enabled by
   // either a present LIFI_API_KEY (which also raises rate limits) or an explicit ENABLE_LIFI opt-in;
@@ -763,7 +775,7 @@ export function loadConfig(
   if (env[RIALTO_API_KEY_ENV]?.trim()) enabledVenues.push('rialto')
   if (enabledVenues.length === 0 && !allowBadDebtOnly) {
     throw new InvalidConfigError(
-      `No venues enabled (set ENABLE_LIFI=true or ${LIFI_API_KEY_ENV} / ${ZEROX_API_KEY_ENV} / ${ONEINCH_API_KEY_ENV} / ${RIALTO_API_KEY_ENV}). Set at least one, or set ALLOW_BAD_DEBT_ONLY=true to run in bad-debt-only mode.`
+      `No venues enabled (set ENABLE_UNISWAP_RHC=true on 4663, ENABLE_LIFI=true or ${LIFI_API_KEY_ENV} / ${ZEROX_API_KEY_ENV} / ${ONEINCH_API_KEY_ENV} / ${RIALTO_API_KEY_ENV}). Set at least one, or set ALLOW_BAD_DEBT_ONLY=true to run in bad-debt-only mode.`
     )
   }
   const zeroxBaseUrl = env.ZEROX_BASE_URL?.trim() || undefined

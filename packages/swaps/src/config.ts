@@ -58,7 +58,10 @@ const swapParamsSchema = z.preprocess(
     zeroxVenue,
     oneInchVenue,
     lifiVenue,
-    liquidSwapVenue
+    liquidSwapVenue,
+    // Defined with the venue but never added here, so `quoteByVenue`'s and `entryFor`'s rialto arms
+    // were outside the union they switch on.
+    rialtoVenue
   ])
 )
 

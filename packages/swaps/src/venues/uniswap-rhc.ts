@@ -1,0 +1,435 @@
+import type { Address, Client, Hex } from 'viem'
+
+import { encodeAbiParameters, encodeFunctionData, encodePacked, getAddress } from 'viem'
+import { multicall } from 'viem/actions'
+
+import type { QuoteParameters, Swap, SwapStep } from '../types'
+
+import { QuoteError } from '../types'
+
+/**
+ * Uniswap on Robinhood Chain (4663), quoted and executed ON CHAIN.
+ *
+ * Every other venue in this package is an HTTP API. None of them can be relied on for Stock Tokens on
+ * this chain: LiFi, 0x and 1inch do not route them, and Rialto is an RFQ maker whose quote is signed
+ * off-chain against inventory nobody else can see. This venue reads the pools themselves, through
+ * Uniswap's own quoter contracts, at the exact size being sold, so its output IS the real depth at the
+ * block it was read — and the fork suite can hold it to that, because a fork has the same pools.
+ *
+ * Routes, all hookless (a hook can tax a swap, which silently breaks any floor):
+ *  - v3 direct, every standard fee tier;
+ *  - v3 two-hop through WETH, every first-hop tier into the WETH/loan fee-500 pool;
+ *  - v4 direct, the standard (fee, tickSpacing) keys.
+ * The best output wins. Execution: v3 through SwapRouter02 `exactInput` (one ERC-20 approval); v4
+ * through the UniversalRouter, which pulls through Permit2 (ERC-20 approval to Permit2, then
+ * `Permit2.approve` to the router), using this chain's NON-STANDARD `ExactInputSingleParams` that
+ * carries a `uint160 sqrtPriceLimitX96` before `hookData`.
+ *
+ * Addresses were measured on 4663 (factory(), poolManager() and code read back); they are pinned here
+ * because nothing else on this chain names them.
+ */
+export const RHC_UNISWAP = {
+  chainId: 4663,
+  quoterV2: getAddress('0x33e885eD0Ec9bF04EcfB19341582aADCb4c8A9E7'),
+  swapRouter02: getAddress('0x60DA87276fF04cF3B26817c885E0746eDca585d6'),
+  v4Quoter: getAddress('0x51f88773169B5598a047fe514f13835E610b69D1'),
+  universalRouter: getAddress('0x8876789976dEcBfCbBbe364623C63652db8C0904'),
+  permit2: getAddress('0x000000000022D473030F116dDEE9F6B43aC78BA3'),
+  weth: getAddress('0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73'),
+  multicall3: getAddress('0xcA11bde05977b3631167028862bE2a173976CA11')
+} as const
+
+const V3_FEES = [100, 500, 3000, 10_000] as const
+/** The WETH -> loan hop of a two-hop route. WETH/USDG's deep pool on 4663 is the 0.05% tier. */
+const V3_WETH_HOP_FEE = 500
+const V4_KEYS = [
+  { fee: 100, tickSpacing: 1 },
+  { fee: 500, tickSpacing: 10 },
+  { fee: 3000, tickSpacing: 60 },
+  { fee: 10_000, tickSpacing: 200 }
+] as const
+
+/**
+ * Quotes per `eth_call`. A quote that crosses many initialized ticks can cost a few million gas, and
+ * Multicall3 forwards all remaining gas to each sub-call in turn, so a long batch lets one expensive
+ * route starve the ones after it. Four keeps every batch well inside a 16M call.
+ */
+const QUOTES_PER_CALL = 4
+/**
+ * How long a quote is reused, in ms. The tick costs a candidate and, moments later, firm-quotes the
+ * same (pair, size); reusing the reading saves the second batch. Shorter than the bot's block poll, so
+ * a reading never outlives the tick that took it — and `simulate()` re-checks the encoded floor anyway.
+ */
+const QUOTE_TTL_MS = 1_500
+const MAX_UINT48 = (1n << 48n) - 1n
+const MAX_UINT128 = (1n << 128n) - 1n
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000' as const
+
+// Uniswap's quoters are nonpayable (they simulate a swap and revert it internally) but return normally
+// to an eth_call. Declared `view` here so they can be batched through Multicall3 like any read.
+const QUOTER_V2_ABI = [
+  {
+    type: 'function',
+    name: 'quoteExactInput',
+    stateMutability: 'view',
+    inputs: [
+      { name: 'path', type: 'bytes' },
+      { name: 'amountIn', type: 'uint256' }
+    ],
+    outputs: [
+      { name: 'amountOut', type: 'uint256' },
+      { name: 'sqrtPriceX96AfterList', type: 'uint160[]' },
+      { name: 'initializedTicksCrossedList', type: 'uint32[]' },
+      { name: 'gasEstimate', type: 'uint256' }
+    ]
+  }
+] as const
+
+const POOL_KEY_COMPONENTS = [
+  { name: 'currency0', type: 'address' },
+  { name: 'currency1', type: 'address' },
+  { name: 'fee', type: 'uint24' },
+  { name: 'tickSpacing', type: 'int24' },
+  { name: 'hooks', type: 'address' }
+] as const
+
+// The standard V4Quoter shape — selector 0xaa9d21cb, the one production quoting on 4663 already uses.
+const V4_QUOTER_ABI = [
+  {
+    type: 'function',
+    name: 'quoteExactInputSingle',
+    stateMutability: 'view',
+    inputs: [
+      {
+        name: 'params',
+        type: 'tuple',
+        components: [
+          { name: 'poolKey', type: 'tuple', components: POOL_KEY_COMPONENTS },
+          { name: 'zeroForOne', type: 'bool' },
+          { name: 'exactAmount', type: 'uint128' },
+          { name: 'hookData', type: 'bytes' }
+        ]
+      }
+    ],
+    outputs: [
+      { name: 'amountOut', type: 'uint256' },
+      { name: 'gasEstimate', type: 'uint256' }
+    ]
+  }
+] as const
+
+// SwapRouter02 (IV3SwapRouter) — no deadline field, unlike the original SwapRouter.
+const SWAP_ROUTER_02_ABI = [
+  {
+    type: 'function',
+    name: 'exactInput',
+    stateMutability: 'payable',
+    inputs: [
+      {
+        name: 'params',
+        type: 'tuple',
+        components: [
+          { name: 'path', type: 'bytes' },
+          { name: 'recipient', type: 'address' },
+          { name: 'amountIn', type: 'uint256' },
+          { name: 'amountOutMinimum', type: 'uint256' }
+        ]
+      }
+    ],
+    outputs: [{ name: 'amountOut', type: 'uint256' }]
+  }
+] as const
+
+const UNIVERSAL_ROUTER_ABI = [
+  {
+    type: 'function',
+    name: 'execute',
+    stateMutability: 'payable',
+    inputs: [
+      { name: 'commands', type: 'bytes' },
+      { name: 'inputs', type: 'bytes[]' },
+      { name: 'deadline', type: 'uint256' }
+    ],
+    outputs: []
+  }
+] as const
+
+const PERMIT2_ABI = [
+  {
+    type: 'function',
+    name: 'approve',
+    stateMutability: 'nonpayable',
+    inputs: [
+      { name: 'token', type: 'address' },
+      { name: 'spender', type: 'address' },
+      { name: 'amount', type: 'uint160' },
+      { name: 'expiration', type: 'uint48' }
+    ],
+    outputs: []
+  }
+] as const
+
+/** UniversalRouter command and V4Router actions (Commands.sol / Actions.sol). */
+const V4_SWAP = '0x10' as const
+const ACTION_SWAP_EXACT_IN_SINGLE = '06'
+const ACTION_SETTLE_ALL = '0c'
+const ACTION_TAKE_ALL = '0f'
+
+/**
+ * RHC's `ExactInputSingleParams`: `(PoolKey, bool zeroForOne, uint128 amountIn, uint128
+ * amountOutMinimum, uint160 sqrtPriceLimitX96, bytes hookData)`. The standard five-field struct
+ * misaligns the router's decoder and reverts with empty data inside `unlockCallback`.
+ */
+const RHC_EXACT_IN_SINGLE = [
+  {
+    type: 'tuple',
+    components: [
+      { name: 'poolKey', type: 'tuple', components: POOL_KEY_COMPONENTS },
+      { name: 'zeroForOne', type: 'bool' },
+      { name: 'amountIn', type: 'uint128' },
+      { name: 'amountOutMinimum', type: 'uint128' },
+      { name: 'sqrtPriceLimitX96', type: 'uint160' },
+      { name: 'hookData', type: 'bytes' }
+    ]
+  }
+] as const
+
+type PoolKey = {
+  currency0: Address
+  currency1: Address
+  fee: number
+  tickSpacing: number
+  hooks: Address
+}
+
+/** One candidate route, as quoted. `label` is for logs: `v3:3000`, `v3:3000>weth:500`, `v4:3000/60`. */
+export type RhcRoute =
+  | { kind: 'v3'; label: string; path: Hex }
+  | { kind: 'v4'; label: string; poolKey: PoolKey; zeroForOne: boolean }
+
+export type RhcBestRoute = { route: RhcRoute; amountOut: bigint }
+
+/** Every hookless route this venue considers for `tokenIn -> tokenOut`, in a fixed order. */
+export function rhcRoutes(tokenIn: Address, tokenOut: Address): RhcRoute[] {
+  const a = getAddress(tokenIn)
+  const b = getAddress(tokenOut)
+  const routes: RhcRoute[] = []
+  for (const fee of V3_FEES) {
+    routes.push({
+      kind: 'v3',
+      label: `v3:${fee}`,
+      path: encodePacked(['address', 'uint24', 'address'], [a, fee, b])
+    })
+  }
+  const weth = RHC_UNISWAP.weth
+  if (a !== weth && b !== weth) {
+    for (const fee of V3_FEES) {
+      routes.push({
+        kind: 'v3',
+        label: `v3:${fee}>weth:${V3_WETH_HOP_FEE}`,
+        path: encodePacked(
+          ['address', 'uint24', 'address', 'uint24', 'address'],
+          [a, fee, weth, V3_WETH_HOP_FEE, b]
+        )
+      })
+    }
+  }
+  const zeroForOne = a.toLowerCase() < b.toLowerCase()
+  const [currency0, currency1] = zeroForOne ? [a, b] : [b, a]
+  for (const { fee, tickSpacing } of V4_KEYS) {
+    routes.push({
+      kind: 'v4',
+      label: `v4:${fee}/${tickSpacing}`,
+      poolKey: { currency0, currency1, fee, tickSpacing, hooks: ZERO_ADDRESS },
+      zeroForOne
+    })
+  }
+  return routes
+}
+
+const quoteCall = (route: RhcRoute, amountIn: bigint) =>
+  route.kind === 'v3'
+    ? ({
+        address: RHC_UNISWAP.quoterV2,
+        abi: QUOTER_V2_ABI,
+        functionName: 'quoteExactInput',
+        args: [route.path, amountIn]
+      } as const)
+    : ({
+        address: RHC_UNISWAP.v4Quoter,
+        abi: V4_QUOTER_ABI,
+        functionName: 'quoteExactInputSingle',
+        args: [
+          { poolKey: route.poolKey, zeroForOne: route.zeroForOne, exactAmount: amountIn, hookData: '0x' }
+        ]
+      } as const)
+
+/** Builds the venue's executable calldata for a chosen route. Pure. */
+export function encodeRhcSwap(args: {
+  route: RhcRoute
+  tokenIn: Address
+  tokenOut: Address
+  amountIn: bigint
+  amountOutMinimum: bigint
+  recipient: Address
+}): Pick<Swap, 'spender' | 'target' | 'callData' | 'preSteps'> {
+  const { route, tokenIn, tokenOut, amountIn, amountOutMinimum, recipient } = args
+  if (route.kind === 'v3') {
+    return {
+      spender: RHC_UNISWAP.swapRouter02,
+      target: RHC_UNISWAP.swapRouter02,
+      callData: encodeFunctionData({
+        abi: SWAP_ROUTER_02_ABI,
+        functionName: 'exactInput',
+        args: [{ path: route.path, recipient, amountIn, amountOutMinimum }]
+      })
+    }
+  }
+  // v4: SWAP_EXACT_IN_SINGLE, then SETTLE_ALL pays the input through Permit2 from the caller (the
+  // Executor), then TAKE_ALL sends the output to the caller with the floor enforced a second time.
+  const swapParams = encodeAbiParameters(RHC_EXACT_IN_SINGLE, [
+    {
+      poolKey: route.poolKey,
+      zeroForOne: route.zeroForOne,
+      amountIn,
+      amountOutMinimum,
+      sqrtPriceLimitX96: 0n,
+      hookData: '0x'
+    }
+  ])
+  const settle = encodeAbiParameters(
+    [{ type: 'address' }, { type: 'uint256' }],
+    [getAddress(tokenIn), amountIn]
+  )
+  const take = encodeAbiParameters(
+    [{ type: 'address' }, { type: 'uint256' }],
+    [getAddress(tokenOut), amountOutMinimum]
+  )
+  const actions = `0x${ACTION_SWAP_EXACT_IN_SINGLE}${ACTION_SETTLE_ALL}${ACTION_TAKE_ALL}` as Hex
+  const input = encodeAbiParameters(
+    [{ type: 'bytes' }, { type: 'bytes[]' }],
+    [actions, [swapParams, settle, take]]
+  )
+  // Permit2 allowance for exactly this amount: SETTLE_ALL consumes all of it, so nothing is left
+  // standing once the transaction ends. The ERC-20 approval to Permit2 is the swap step's own
+  // approvePair (spender = Permit2), which the Executor also zeroes before setting.
+  const permitStep: SwapStep = {
+    tokenIn: getAddress(tokenIn),
+    tokenOut: getAddress(tokenIn),
+    target: RHC_UNISWAP.permit2,
+    value: 0n,
+    callData: encodeFunctionData({
+      abi: PERMIT2_ABI,
+      functionName: 'approve',
+      args: [getAddress(tokenIn), RHC_UNISWAP.universalRouter, amountIn, Number(MAX_UINT48)]
+    }),
+    amountIn: { source: 'fixed', value: amountIn }
+  }
+  return {
+    spender: RHC_UNISWAP.permit2,
+    target: RHC_UNISWAP.universalRouter,
+    callData: encodeFunctionData({
+      abi: UNIVERSAL_ROUTER_ABI,
+      functionName: 'execute',
+      args: [V4_SWAP, [input], MAX_UINT48]
+    }),
+    preSteps: [permitStep]
+  }
+}
+
+export type RhcUniswapVenue = {
+  /**
+   * The best real output for selling exactly `amountIn` of `tokenIn` into `tokenOut` across every
+   * route above, read from the chain at `latest`. `null` when no route fills any of it.
+   */
+  bestRoute: (tokenIn: Address, tokenOut: Address, amountIn: bigint) => Promise<RhcBestRoute | null>
+  /** Firm quote in the shared {@link Swap} shape, with break-even encoded as the on-chain floor. */
+  quote: (params: QuoteParameters) => Promise<Swap>
+}
+
+/**
+ * Builds the on-chain RHC venue over a read client. Refuses any chain but 4663: every address above is
+ * this chain's alone.
+ */
+export function createRhcUniswapVenue(deps: { client: Client; chainId: number }): RhcUniswapVenue {
+  if (deps.chainId !== RHC_UNISWAP.chainId) {
+    throw new Error(`uniswap-rhc is pinned to chain ${RHC_UNISWAP.chainId}, not ${deps.chainId}`)
+  }
+  const cache = new Map<string, { at: number; value: Promise<RhcBestRoute | null> }>()
+
+  const read = async (
+    tokenIn: Address,
+    tokenOut: Address,
+    amountIn: bigint
+  ): Promise<RhcBestRoute | null> => {
+    if (amountIn <= 0n || amountIn > MAX_UINT128) return null
+    const routes = rhcRoutes(tokenIn, tokenOut)
+    const batches: RhcRoute[][] = []
+    for (let i = 0; i < routes.length; i += QUOTES_PER_CALL) {
+      batches.push(routes.slice(i, i + QUOTES_PER_CALL))
+    }
+    // Typed at the boundary: viem's multicall generics cannot follow a mixed-ABI contract list.
+    const results = (await Promise.all(
+      batches.map(batch =>
+        multicall(deps.client, {
+          allowFailure: true,
+          multicallAddress: RHC_UNISWAP.multicall3,
+          contracts: batch.map(route => quoteCall(route, amountIn))
+        } as never)
+      )
+    )) as unknown as { status: 'success' | 'failure'; result?: unknown }[][]
+    const flat = results.flat()
+    let best: RhcBestRoute | null = null
+    for (const [i, r] of flat.entries()) {
+      const route = routes[i]
+      if (!route || r.status !== 'success' || !Array.isArray(r.result)) continue
+      const amountOut: unknown = r.result[0]
+      if (typeof amountOut !== 'bigint' || amountOut <= 0n) continue
+      if (best === null || amountOut > best.amountOut) best = { route, amountOut }
+    }
+    return best
+  }
+
+  const bestRoute = (tokenIn: Address, tokenOut: Address, amountIn: bigint) => {
+    const key = `${getAddress(tokenIn)}:${getAddress(tokenOut)}:${amountIn}`
+    const now = Date.now()
+    const hit = cache.get(key)
+    if (hit && now - hit.at < QUOTE_TTL_MS) return hit.value
+    for (const [k, v] of cache) if (now - v.at >= QUOTE_TTL_MS) cache.delete(k)
+    const value = read(tokenIn, tokenOut, amountIn)
+    // A failed read must not be served to the next caller as if it were an answer.
+    value.catch(() => cache.delete(key))
+    cache.set(key, { at: now, value })
+    return value
+  }
+
+  return {
+    bestRoute,
+    async quote(params) {
+      const best = await bestRoute(params.tokenIn, params.tokenOut, params.amountIn)
+      if (!best) throw new QuoteError('no_route', 'uniswap-rhc: no pool fills this size')
+      const floor = params.minAcceptableAmountOut
+      // Break-even is the encoded floor whenever the pools can pay it. When they cannot, the quote is
+      // still returned with its real output as the bound, so the quoting layer reports `floor_unmet`
+      // (an economic verdict, never backed off) instead of a transport failure.
+      const amountOutMinimum = best.amountOut >= floor ? floor : best.amountOut
+      const encoded = encodeRhcSwap({
+        route: best.route,
+        tokenIn: params.tokenIn,
+        tokenOut: params.tokenOut,
+        amountIn: params.amountIn,
+        amountOutMinimum,
+        recipient: params.executor
+      })
+      return {
+        ...encoded,
+        value: 0n,
+        amountIn: { source: 'fixed', value: params.amountIn },
+        expectedAmountOut: best.amountOut,
+        amountOutMinimum,
+        minOutSource: 'venue',
+        routeLabel: best.route.label
+      }
+    }
+  }
+}
